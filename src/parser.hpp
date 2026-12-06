@@ -8,18 +8,16 @@
 enum ParseState{
   STARTING,
   PARSING_ALL_ELEMENTS,
-  PARSING_ELEMENT_LETTERS,
-  PARSING_NUMBERS
+  PARSING_ELEMENT_LETTERS
 };
 struct Parser{
   int socket_fd = -1;
   std::vector<uint8_t> read_buffer;
-  int read_buffer_ptr = 0;;
-  bool astrix_passed = false;
-  ParseState current_state;
+  int read_buffer_ptr = 0;
+  ParseState current_state = STARTING;
   int num_of_elements = 0;
   int num_of_letters = 0;
-  std::vector<string> command_array;
+  std::vector<std::string> command_array;
   std::deque<uint8_t> write_buffer;
 };
 inline int parseNumber(int& p, std::vector<uint8_t>& readbuff){
@@ -49,7 +47,7 @@ inline int parseNumber(int& p, std::vector<uint8_t>& readbuff){
   return -1;
 }
 
-inline int parseCommand(int& p, std::vector<uint8_t>& readbuff, std::vector<string>& command_array){
+inline int parseCommand(int& p, std::vector<uint8_t>& readbuff, std::vector<std::string>& command_array){
   int x = p;
   if(readbuff[p] != '$'){
     return -2;

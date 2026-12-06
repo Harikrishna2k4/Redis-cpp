@@ -125,59 +125,59 @@ int main(){
           ParseState& state = client.current_state;
           while(p < readbuff.size()){
             if(state == STARTING){
-              if(readbuff[p] != '*' && client.astrix_passed == false){
+              if(readbuff[p] != '*'){
                 state = STARTING;
                 cerr << "invalid command, try again!!\n";
                 readbuff.clear();
+                command_array.clear();
+                p = 0;
                 break;
               }
-              client.astrix_passed = true;
               if(p+1 >= readbuff.size()){
                 break;
               }
               p++;
-              state = PARSING_NUMBERS;
               int parsenum = parseNumber(p, readbuff);
               if(parsenum == -1){
+                p--;
                 break;
               } else if(parsenum == -2){
                 state = STARTING;
                 cerr << "invalid command, try again!!\n";
                 readbuff.clear();
-                break;
-              }
-              client.num_of_elements = parsenum;
-              state = PARSING_ALL_ELEMENTS;
-              if(p+1 >= readbuff.size()){
+                command_array.clear();
+                p = 0;
                 break;
               }
               p++;
-              while(client.num_of_elements > 0){
-                int prscmd = parseCommand(p, readbuff, command_array);
-                if(prscmd == -1){
-                  break;
-                } else if(prscmd == -2){
-                  cerr << "invalid command, try again!!\n";
-                  state = STARTING;
-                  readbuff.clear();
-                  break;
-                }
-                client.num_of_elements--;
-              }
-              if(p+1 < readbuff.size()){
-                p++;
-              } else{
+              client.num_of_elements = parsenum;
+              state = PARSING_ALL_ELEMENTS;
+              
+            } else if(state == PARSING_ALL_ELEMENTS){
+              int prscmd = parseCommand(p, readbuff, command_array);
+              if(prscmd == -1){
+                break;
+              } else if(prscmd == -2){
+                cerr << "invalid command, try again!!\n";
+                state = STARTING;
+                command_array.clear();
                 readbuff.clear();
                 p = 0;
+                break;
               }
-              
-              state = STARTING;
-            } else if(state == PARSING_ALL_ELEMENTS){
-              
-            } else if(state == PARSING_ELEMENT_LETTERS){
+              p++;
+              client.num_of_elements--;
+              if(client.num_of_elements == 0){
 
-            } else if(state == PARSING_NUMBERS){
-              
+                // call CommandHandler here
+
+                state = STARTING;
+                command_array.clear();
+                if(p >= readbuff.size()){
+                  readbuff.clear();
+                  p = 0;
+                }
+              }
             }
             
           }
@@ -190,6 +190,3 @@ int main(){
   close(sock);
   return 0;
 }
-
-
-
