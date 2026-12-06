@@ -8,8 +8,19 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/epoll.h>
+#include <vector>
+#include <string>
+#include <deque>
+#include <cstdint>
+#include <iterator>
+#include <unordered_map>
+#include "CommandHandler.hpp"
+#include "parser.hpp"
 
 using namespace std;
+
+
+
 int main(){
   cout << unitbuf;
   cerr << unitbuf;
@@ -50,10 +61,13 @@ int main(){
   event.events = EPOLLIN;
   event.data.fd = sock;
   int sock_epoll = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, sock, &event);
-  
+  if(sock_epoll == -1){
+    cerr << "socket is not sent to kernal via epoll\n";
+  }
   int MAX_EVENT = 1000;
   struct epoll_event events[MAX_EVENT];
-
+  unordered_map<int, Parser> clients_map;
+  unordered_map<string, CommandHandler> commandhandler;
   while(true){
     int no_of_events = epoll_wait(epoll_fd, events, MAX_EVENT, -1);
 
@@ -68,6 +82,7 @@ int main(){
           cerr << "failed to accept the connection\n";
           continue;
         }
+
         struct epoll_event event;
         event.events = EPOLLIN;
         event.data.fd = clientsocket;
@@ -76,21 +91,98 @@ int main(){
           cerr << "client not connected\n";
         } else{
           cout << "client connected\n";
+          Parser clientparser;
+          clientparser.socket_fd = clientsocket;
+          clientparser.current_state = STARTING;
+          clientparser.read_buffer_ptr = 0;
+          clients_map[clientsocket] = clientparser;
         }
       } else{
-        char buf[1024];
-        ssize_t req = 5;
-        const char *res = "+PONG\r\n";
-        req = recv(fd, buf, sizeof(buf), 0);
-        if(req == -1 || req == 0){
+        char buffer[1024];
+        ssize_t size_of_input = 5;
+        string res = "-ERR unknown command\r\n";
+        size_of_input = recv(fd, buffer, sizeof(buffer), 0);
+        if(size_of_input == 0){
+          epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
           close(fd);
+          clients_map.erase(fd);
+          continue;
+        } else if(size_of_input == -1){
+          if(errno == EAGAIN || errno == EWOULDBLOCK){
+            continue;
+          } else{
+            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+            close(fd);
+            clients_map.erase(fd);
+            continue;
+          }
         } else{
-          send(fd, res, strlen(res), 0);
+          Parser& client = clients_map[fd];
+          vector<uint8_t>& readbuff = client.read_buffer;
+          readbuff.insert(readbuff.end(), buffer, buffer + size_of_input);
+          int &p = client.read_buffer_ptr;
+          vector<string>& command_array = client.command_array;
+          ParseState& state = client.current_state;
+          while(p < readbuff.size()){
+            if(state == STARTING){
+              if(readbuff[p] != '*' && client.astrix_passed == false){
+                state = STARTING;
+                cerr << "invalid command, try again!!\n";
+                readbuff.clear();
+                break;
+              }
+              client.astrix_passed = true;
+              if(p+1 >= readbuff.size()){
+                break;
+              }
+              p++;
+              state = PARSING_NUMBERS;
+              int parsenum = parseNumber(p, readbuff);
+              if(parsenum == -1){
+                break;
+              } else if(parsenum == -2){
+                state = STARTING;
+                cerr << "invalid command, try again!!\n";
+                readbuff.clear();
+                break;
+              }
+              client.num_of_elements = parsenum;
+              state = PARSING_ALL_ELEMENTS;
+              if(p+1 >= readbuff.size()){
+                break;
+              }
+              p++;
+              while(client.num_of_elements > 0){
+                int prscmd = parseCommand(p, readbuff, command_array);
+                if(prscmd == -1){
+                  break;
+                } else if(prscmd == -2){
+                  cerr << "invalid command, try again!!\n";
+                  state = STARTING;
+                  readbuff.clear();
+                  break;
+                }
+                client.num_of_elements--;
+              }
+              if(p+1 < readbuff.size()){
+                p++;
+              } else{
+                readbuff.clear();
+                p = 0;
+              }
+              
+              state = STARTING;
+            } else if(state == PARSING_ALL_ELEMENTS){
+              
+            } else if(state == PARSING_ELEMENT_LETTERS){
+
+            } else if(state == PARSING_NUMBERS){
+              
+            }
+            
+          }
         }
-        
       }
-      
-       
     }
   }
   
@@ -98,3 +190,6 @@ int main(){
   close(sock);
   return 0;
 }
+
+
+
