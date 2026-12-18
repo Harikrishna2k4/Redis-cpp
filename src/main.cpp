@@ -14,12 +14,13 @@
 #include <cstdint>
 #include <iterator>
 #include <unordered_map>
-#include "CommandHandler.hpp"
 #include "parser.hpp"
+#include "CommandHandler.hpp"
+
 
 using namespace std;
 
-
+std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array);
 
 int main(){
   cout << unitbuf;
@@ -67,7 +68,6 @@ int main(){
   int MAX_EVENT = 1000;
   struct epoll_event events[MAX_EVENT];
   unordered_map<int, Parser> clients_map;
-  unordered_map<string, CommandHandler> commandhandler;
   while(true){
     int no_of_events = epoll_wait(epoll_fd, events, MAX_EVENT, -1);
 
@@ -168,9 +168,12 @@ int main(){
               p++;
               client.num_of_elements--;
               if(client.num_of_elements == 0){
-
                 // call CommandHandler here
-
+                vector<vector<string>> output_cmd_array = executeCommands(command_array);
+                string output = OutputString(output_cmd_array);
+                if(!output.empty()){
+                  send(fd, output.data(), output.size(), 0);
+                }
                 state = STARTING;
                 command_array.clear();
                 if(p >= readbuff.size()){

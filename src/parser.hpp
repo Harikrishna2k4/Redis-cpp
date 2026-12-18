@@ -10,6 +10,8 @@ enum ParseState{
   PARSING_ALL_ELEMENTS,
   PARSING_ELEMENT_LETTERS
 };
+
+
 struct Parser{
   int socket_fd = -1;
   std::vector<uint8_t> read_buffer;
@@ -20,6 +22,8 @@ struct Parser{
   std::vector<std::string> command_array;
   std::deque<uint8_t> write_buffer;
 };
+
+
 inline int parseNumber(int& p, std::vector<uint8_t>& readbuff){
   if(p >= readbuff.size() || '0' > readbuff[p] || readbuff[p] > '9'){
     return -2;
@@ -47,6 +51,8 @@ inline int parseNumber(int& p, std::vector<uint8_t>& readbuff){
   return -1;
 }
 
+
+
 inline int parseCommand(int& p, std::vector<uint8_t>& readbuff, std::vector<std::string>& command_array){
   int x = p;
   if(readbuff[p] != '$'){
@@ -71,4 +77,22 @@ inline int parseCommand(int& p, std::vector<uint8_t>& readbuff, std::vector<std:
   command_array.push_back(command);
   p += num_of_letters + 1;
   return 0;
+}
+
+
+inline std::string OutputString(std::vector<std::vector<std::string>>& output_cmd_array){
+  std::string output;
+  if(output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "ERROR"){
+    output = "-ERR " + output_cmd_array[0][0] + "\r\n";
+    return output;
+  } else if(output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "SIMPLE"){
+    output = "+" + output_cmd_array[0][0] + "\r\n";
+    return output;
+  } else if(output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "BULK"){
+    output = "$" + std::to_string(output_cmd_array[0][0].size()) + "\r\n" + output_cmd_array[0][0] + "\r\n";
+    return output;
+  } else if(output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "NULL"){
+    return "$-1\r\n";
+  }
+  return "";
 }
