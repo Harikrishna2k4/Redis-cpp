@@ -1,4 +1,6 @@
 file(REMOVE_RECURSE
+  "CMakeFiles/redis_server.dir/src/CommandHandler.cpp.o"
+  "CMakeFiles/redis_server.dir/src/CommandHandler.cpp.o.d"
   "CMakeFiles/redis_server.dir/src/main.cpp.o"
   "CMakeFiles/redis_server.dir/src/main.cpp.o.d"
   "redis_server"

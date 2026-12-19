@@ -91,8 +91,22 @@ inline std::string OutputString(std::vector<std::vector<std::string>>& output_cm
   } else if(output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "BULK"){
     output = "$" + std::to_string(output_cmd_array[0][0].size()) + "\r\n" + output_cmd_array[0][0] + "\r\n";
     return output;
-  } else if(output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "NULL"){
+  } else if(output_cmd_array[1][0] == "NULL"){
     return "$-1\r\n";
+  } else if(output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "INTEGER"){
+    return ":"+ output_cmd_array[0][0] +"\r\n";
+  } else if (output_cmd_array[0].size() == 1 && output_cmd_array[1][0] == "WRONGTYPE") {
+    return "-WRONGTYPE " + output_cmd_array[0][0] + "\r\n";
+  } else if(output_cmd_array[1][0] == "ARRAY"){
+    std::string outputstr = "*" + std::to_string(output_cmd_array[0].size()) + "\r\n";
+    for(int i = 0; i < output_cmd_array[0].size(); i++){
+      outputstr +="$" + std::to_string(output_cmd_array[0][i].size()) + "\r\n" + output_cmd_array[0][i] + "\r\n";
+    }
+    return outputstr;
+  } else if(output_cmd_array[1][0] == "NULLARRAY"){
+    return "*-1\r\n";
+  } else if(output_cmd_array[1][0] == "BLOCK"){
+    return "";
   }
   return "";
 }

@@ -129,6 +129,30 @@ redis_server/fast:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/redis_server.dir/build.make CMakeFiles/redis_server.dir/build
 .PHONY : redis_server/fast
 
+src/CommandHandler.o: src/CommandHandler.cpp.o
+.PHONY : src/CommandHandler.o
+
+# target to build an object file
+src/CommandHandler.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/redis_server.dir/build.make CMakeFiles/redis_server.dir/src/CommandHandler.cpp.o
+.PHONY : src/CommandHandler.cpp.o
+
+src/CommandHandler.i: src/CommandHandler.cpp.i
+.PHONY : src/CommandHandler.i
+
+# target to preprocess a source file
+src/CommandHandler.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/redis_server.dir/build.make CMakeFiles/redis_server.dir/src/CommandHandler.cpp.i
+.PHONY : src/CommandHandler.cpp.i
+
+src/CommandHandler.s: src/CommandHandler.cpp.s
+.PHONY : src/CommandHandler.s
+
+# target to generate assembly for a file
+src/CommandHandler.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/redis_server.dir/build.make CMakeFiles/redis_server.dir/src/CommandHandler.cpp.s
+.PHONY : src/CommandHandler.cpp.s
+
 src/main.o: src/main.cpp.o
 .PHONY : src/main.o
 
@@ -162,6 +186,9 @@ help:
 	@echo "... edit_cache"
 	@echo "... rebuild_cache"
 	@echo "... redis_server"
+	@echo "... src/CommandHandler.o"
+	@echo "... src/CommandHandler.i"
+	@echo "... src/CommandHandler.s"
 	@echo "... src/main.o"
 	@echo "... src/main.i"
 	@echo "... src/main.s"

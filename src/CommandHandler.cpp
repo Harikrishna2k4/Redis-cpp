@@ -1,0 +1,389 @@
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <functional>
+#include <algorithm>
+#include <chrono>
+#include <tuple>
+#include <variant>
+#include <cctype>
+#include <deque>
+#include <set>
+#include <utility>
+#include <sys/socket.h>
+#include <unordered_set>
+
+struct CommandContext {
+    int client_fd;
+};
+
+
+using CommandFn = std::function<std::vector<std::vector<std::string>>(const std::vector<std::string>&, CommandContext&)>;
+
+std::unordered_map<std::string, std::variant<std::string, std::deque<std::string>>> datahashmap;
+std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
+std::unordered_map<std::string, std::deque<std::tuple<long long, long long, int>>> keyToClientMap; // tuple(timecreated, lifetimeduration, fd)
+std::unordered_map<std::string, std::tuple<long long, std::chrono::time_point<std::chrono::steady_clock>, std::string>> timerhashmap;
+std::set<std::pair<long long, int>> expiringclientset;
+
+std::string toUpper(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
+    return s;
+}
+
+inline bool commandValidtime(const std::string& key){
+    if(timerhashmap.contains(key)){
+        std::chrono::time_point<std::chrono::steady_clock> nowtime = std::chrono::steady_clock::now();
+        auto [expiryduration, starttime, timetype] = timerhashmap[key];
+        std::string timeunit = toUpper(timetype);
+        auto elapsedduration = nowtime - starttime;
+        auto elapsedmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(elapsedduration).count();
+        auto elapsedsec = std::chrono::duration_cast<std::chrono::seconds>(elapsedduration).count();
+        if((timeunit == "PX" && elapsedmillisec >= expiryduration) || (timeunit == "EX" && elapsedsec >= expiryduration)){
+            datahashmap.erase(key);
+            timerhashmap.erase(key);
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<std::vector<std::string>> handlePing(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() > 2){
+        return {{"Wrong number of arguements!"},{"ERROR"}};
+    }
+    if (command_array.size() == 2){
+        return {{command_array[1]},{"BULK"}};
+    }
+    return {{"PONG"},{"SIMPLE"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleEcho(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() == 1 || command_array.size() > 2){
+        return {{"Wrong number of arguements!"},{"ERROR"}};
+    }
+    return {{command_array[1]},{"BULK"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleSet(const std::vector<std::string>& command_array, CommandContext& ctx){
+    int size = command_array.size();
+    if(size < 3){
+        return {{"Wrong number of arguements!"},{"ERROR"}};
+    } else if(size == 3){
+        datahashmap[command_array[1]] = command_array[2];
+        timerhashmap.erase(command_array[1]);
+        return {{"OK"},{"SIMPLE"}};
+    } else if(size == 5){
+        std::string timetype = toUpper(command_array[3]);
+        if(timetype == "EX" || timetype == "PX"){
+            if(timerhashmap.contains(command_array[1])){
+                timerhashmap.erase(command_array[1]);
+                datahashmap.erase(command_array[1]);
+            }
+            timerhashmap[command_array[1]] = {std::stoi(command_array[4]), std::chrono::steady_clock::now(), command_array[3]};
+            datahashmap[command_array[1]] = command_array[2];
+            return {{"OK"},{"SIMPLE"}};
+        } else{
+            return {{"Wrong arguement"},{"ERROR"}};
+        }
+    }
+    return {{"WRONG arguements"}, {"ERROR"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleGet(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() != 2){
+        return {{"Wrong number of arguements!"},{"ERROR"}};
+    } else if(!datahashmap.contains(command_array[1])){
+        return {{"-1"}, {"NULL"}};
+    }
+    if(!commandValidtime(command_array[1])){
+        return {{"-1"}, {"NULL"}};
+    }
+    if(auto* str = std::get_if<std::string>(& datahashmap.at(command_array[1]))){
+        return {{*str}, {"BULK"}};
+    }
+    return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleRpush(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() < 3){
+        return {{"Minimum three arguements required!"},{"ERROR"}};
+    }
+    std::string key = command_array[1];
+    commandValidtime(key);
+    if(!datahashmap.contains(key)){
+        std::deque<std::string> temp;
+        datahashmap[key] = temp;
+    }
+    auto* liststr_ptr = std::get_if<std::deque<std::string>>(& datahashmap.at(key));
+    if(liststr_ptr == nullptr) return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+    for(int i = 2; i < command_array.size(); i++){
+        liststr_ptr -> push_back(command_array[i]);
+    }
+    std::string sizestring = std::to_string(liststr_ptr -> size());
+    if(keyToClientMap.contains(key)){
+        std::deque<std::tuple<long long, long long, int>>& queue = keyToClientMap[key];
+        while(!queue.empty() && !liststr_ptr -> empty()){
+            auto [timecreated, lifetimeduration, fd] = queue.front();
+            queue.pop_front();
+            if(lifetimeduration > 0) expiringclientset.erase({timecreated + lifetimeduration, fd});
+            std::deque<std::string> keylist = clientToKeyMap[fd];
+            for(int i = 0; i < keylist.size(); i++){
+                std::string removekey = keylist[i];
+                if (removekey == key) continue;
+                std::erase_if(keyToClientMap[removekey], [fd](const auto& element){ return std::get<2>(element) == fd;});
+                if(keyToClientMap[removekey].empty()) keyToClientMap.erase(removekey);
+            }            
+            clientToKeyMap.erase(fd);
+            long long nowmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if(lifetimeduration == 0 || timecreated + lifetimeduration > nowmillisec){
+                std::string deletedelement = liststr_ptr -> front();
+                liststr_ptr -> pop_front();
+                std::string output = "*2\r\n$" + std::to_string(key.size()) + "\r\n" + key + "\r\n$" + std::to_string(deletedelement.size()) + "\r\n" + deletedelement + "\r\n";
+                if(!output.empty()){
+                  send(fd, output.data(), output.size(), 0);
+                }
+            }
+        }
+        if(queue.empty()) keyToClientMap.erase(key);
+        if(liststr_ptr -> empty()) datahashmap.erase(key);
+    }
+    return {{sizestring},{"INTEGER"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleLpush(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() < 3){
+        return {{"Minimum three arguements required!"},{"ERROR"}};
+    }
+    std::string key = command_array[1];
+    commandValidtime(command_array[1]);
+    if(!datahashmap.contains(command_array[1])){
+        std::deque<std::string> temp;
+        datahashmap[command_array[1]] = temp;
+    } 
+    auto* liststr_ptr = std::get_if<std::deque<std::string>>(& datahashmap.at(command_array[1]));
+    if(liststr_ptr == nullptr) return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+    for(int i = 2; i < command_array.size(); i++){
+        liststr_ptr -> push_front(command_array[i]);
+    }
+    std::string sizestring = std::to_string(liststr_ptr -> size());
+    if(keyToClientMap.contains(key)){
+        std::deque<std::tuple<long long, long long, int>>& queue = keyToClientMap[key];
+        while(!queue.empty() && !liststr_ptr -> empty()){
+            auto [timecreated, lifetimeduration, fd] = queue.front();
+            queue.pop_front();
+            if(lifetimeduration > 0) expiringclientset.erase({timecreated + lifetimeduration, fd});
+            std::deque<std::string> keylist = clientToKeyMap[fd];
+            for(int i = 0; i < keylist.size(); i++){
+                std::string removekey = keylist[i];
+                if (removekey == key) continue;
+                std::erase_if(keyToClientMap[removekey], [fd](const auto& element){ return std::get<2>(element) == fd;});
+                if(keyToClientMap[removekey].empty()) keyToClientMap.erase(removekey);
+            }            
+            clientToKeyMap.erase(fd);
+            long long nowmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if(lifetimeduration == 0 || timecreated + lifetimeduration > nowmillisec){
+                std::string deletedelement = liststr_ptr -> front();
+                liststr_ptr -> pop_front();
+                std::string output = "*2\r\n$" + std::to_string(key.size()) + "\r\n" + key + "\r\n$" + std::to_string(deletedelement.size()) + "\r\n" + deletedelement + "\r\n";
+                if(!output.empty()){
+                  send(fd, output.data(), output.size(), 0);
+                }
+            }
+        }
+        if(queue.empty()) keyToClientMap.erase(key);
+        if(liststr_ptr -> empty()) datahashmap.erase(key);
+    }
+    return {{sizestring },{"INTEGER"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleLrange(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() != 4) return {{"Exactly four arguements required!"},{"ERROR"}};
+    bool startnegative = false;
+    bool endnegative = false;
+    if(command_array[2][0] == '-') startnegative = true;
+    if(command_array[3][0] == '-') endnegative = true;
+    for(int j = 2; j <= 3; j++){
+        std::string str = command_array[j];
+        if (str.empty()) return {{"Wrong arguement"}, {"ERROR"}};
+        for(int i = 0; i < str.size(); i++){
+            if(j==2 && startnegative && i==0){
+                if(command_array[2].size() == 1) return {{"WRONG arguements"}, {"ERROR"}};
+                continue;
+            }
+            if(j==3 && endnegative && i==0){
+                if(command_array[3].size() == 1) return {{"WRONG arguements"}, {"ERROR"}};
+                continue;
+            }
+            if('0'> str[i] || str[i] > '9') return {{"Wrong arguement"},{"ERROR"}};
+        }
+    }
+    if(!commandValidtime(command_array[1]) || !datahashmap.contains(command_array[1])){
+        return {{},{"ARRAY"}};
+    }
+    auto* liststr_ptr = std::get_if<std::deque<std::string>>(& datahashmap.at(command_array[1]));
+    if(liststr_ptr == nullptr) return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+    long long size = static_cast<long long>(liststr_ptr -> size());
+    int start = stoi(command_array[2]);
+    int end = stoi(command_array[3]);
+    if(startnegative && start + size < 0){
+        start = 0;
+    } else if(startnegative){
+        start = size + start;
+    }
+    if(end + size < 0) return {{},{"ARRAY"}};
+    if(endnegative){
+        end = size + end;
+    } else if(end >= size){
+        end = size - 1;
+    }
+    if(start >= size || start > end) return {{},{"ARRAY"}};
+    std::vector<std::string> output_cmd_array;
+    for(int i = start; i <= end; i++){
+        output_cmd_array.push_back((*liststr_ptr)[i]);
+    }
+    return {output_cmd_array,{"ARRAY"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleLlen(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() != 2){
+        return {{"Exactly two arguements required!"},{"ERROR"}};
+    }
+    if(!commandValidtime(command_array[1]) || !datahashmap.contains(command_array[1])){
+        return {{"0"}, {"INTEGER"}};
+    }
+    auto* liststr_ptr = std::get_if<std::deque<std::string>>(& datahashmap.at(command_array[1]));
+    if(liststr_ptr == nullptr) return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+    return {{std::to_string(liststr_ptr -> size())}, {"INTEGER"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleLpop(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() < 2 || command_array.size() > 3){
+        return {{"Minimum two arguements required!"},{"ERROR"}};
+    }
+    if(!commandValidtime(command_array[1]) || !datahashmap.contains(command_array[1])){
+        return {{}, {"NULL"}};
+    }
+    auto* liststr_ptr = std::get_if<std::deque<std::string>>(& datahashmap.at(command_array[1]));
+    if(liststr_ptr == nullptr) return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+    long long size = static_cast<long long>(liststr_ptr -> size());
+    if(size == 0) return {{}, {"NULL"}};
+    if(command_array.size() == 3){
+        std::string str = command_array[2];
+        for(int i = 0; i < str.size(); i++){
+            if('0'> str[i] || str[i] > '9') return {{"Wrong arguement"},{"ERROR"}};
+        }
+        std::vector<std::string> output_cmd_array;
+        long long count = stoll(command_array[2]);
+        if(count > size) count = size;
+        for(int i = 0; i < count; i++){
+            output_cmd_array.push_back(liststr_ptr -> front());
+            liststr_ptr -> pop_front();
+        }
+        if(liststr_ptr -> size() == 0){
+            datahashmap.erase(command_array[1]);
+            timerhashmap.erase(command_array[1]);
+        }
+        return {output_cmd_array, {"ARRAY"}};
+    } else{
+        std::string frontelement = liststr_ptr -> front();
+        liststr_ptr->pop_front();
+        if(liststr_ptr -> size() == 0){
+            datahashmap.erase(command_array[1]);
+            timerhashmap.erase(command_array[1]);
+        }
+        return {{frontelement}, {"BULK"}};
+    }
+}
+
+
+static std::vector<std::vector<std::string>> handleBlpop(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() < 3){
+        return {{"Minimum three arguements required!"},{"ERROR"}};
+    }
+    std::string str = command_array[command_array.size() - 1];
+    if (str == ".") return {{"Wrong arguement"}, {"ERROR"}};
+    int decimalpointcount = 0;
+    std::unordered_set<std::string> visitedkeys;
+    for(int i = 0; i < str.size(); i++){
+        if(str[i] == '.'){
+            decimalpointcount++;
+            continue;;
+        }
+        if('0'> str[i] || str[i] > '9' || decimalpointcount == 2) return {{"Wrong arguement"},{"ERROR"}};
+    }
+    for(int i = 1; i < command_array.size() - 1; i++){
+        std::string key = command_array[i];
+        if(visitedkeys.contains(key)) continue;
+        visitedkeys.insert(key);
+        if(!commandValidtime(key) || !datahashmap.contains(key)){
+            continue;
+        }
+        auto* liststr_ptr = std::get_if<std::deque<std::string>>(& datahashmap.at(key));
+        if(datahashmap.contains(key)){
+            if(liststr_ptr == nullptr) return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+            if(liststr_ptr -> empty()){
+                datahashmap.erase(key);
+                timerhashmap.erase(key);
+                continue;
+            } else{
+                std::string poppedelement =  liststr_ptr -> front();
+                liststr_ptr->pop_front();
+                if(liststr_ptr -> empty()){
+                    datahashmap.erase(key);
+                    timerhashmap.erase(key);
+                }
+                return {{key, poppedelement}, {"ARRAY"}};
+            }
+        }
+    }
+    visitedkeys.clear();
+    auto nowmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    for(int i = 1; i < command_array.size() - 1; i++){
+        std::string keyy = command_array[i];
+        if(visitedkeys.contains(keyy)) continue;
+        visitedkeys.insert(keyy);
+        clientToKeyMap[ctx.client_fd].push_back(keyy);
+        long long timeduration = static_cast<long long>(std::stod(command_array[command_array.size() - 1]) * 1000);
+        keyToClientMap[keyy].push_back({nowmillisec, timeduration, ctx.client_fd});
+        if(timeduration > 0) expiringclientset.insert({nowmillisec + timeduration, ctx.client_fd});
+    }
+    return {{}, {"BLOCK"}};
+}
+
+
+static const std::unordered_map<std::string, CommandFn> commandMap = {
+    {"ECHO", handleEcho},
+    {"PING", handlePing},
+    {"SET", handleSet},
+    {"GET", handleGet},
+    {"RPUSH", handleRpush},
+    {"LRANGE", handleLrange},
+    {"LPUSH", handleLpush},
+    {"LLEN", handleLlen},
+    {"LPOP", handleLpop},
+    {"BLPOP", handleBlpop}
+};
+
+std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.empty()){
+        return {};
+    }
+    std::string cmd = command_array[0];
+    std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+    auto it = commandMap.find(cmd);
+    if(it != commandMap.end()){
+        return it -> second(command_array, ctx);
+    }
+    return {{"Unknown command"},{"ERROR"}};
+}
+
+

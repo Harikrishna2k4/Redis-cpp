@@ -1,1 +1,1 @@
-/usr/bin/c++ CMakeFiles/redis_server.dir/src/main.cpp.o -o redis_server 
+/usr/bin/c++ CMakeFiles/redis_server.dir/src/main.cpp.o CMakeFiles/redis_server.dir/src/CommandHandler.cpp.o -o redis_server 

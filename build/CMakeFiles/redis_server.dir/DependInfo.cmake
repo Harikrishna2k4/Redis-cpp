@@ -8,6 +8,7 @@ set(CMAKE_DEPENDS_LANGUAGES
 
 # The set of dependency files which are needed:
 set(CMAKE_DEPENDS_DEPENDENCY_FILES
+  "/home/hari/Documents/Redis-cpp/src/CommandHandler.cpp" "CMakeFiles/redis_server.dir/src/CommandHandler.cpp.o" "gcc" "CMakeFiles/redis_server.dir/src/CommandHandler.cpp.o.d"
   "/home/hari/Documents/Redis-cpp/src/main.cpp" "CMakeFiles/redis_server.dir/src/main.cpp.o" "gcc" "CMakeFiles/redis_server.dir/src/main.cpp.o.d"
   )
 

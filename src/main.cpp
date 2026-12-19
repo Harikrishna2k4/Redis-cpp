@@ -4,7 +4,6 @@
 #include <cstring>
 #include <unistd.h>
 #include <sys/types.h>
-#include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <sys/epoll.h>
@@ -14,13 +13,21 @@
 #include <cstdint>
 #include <iterator>
 #include <unordered_map>
+#include <set>
+#include <utility>
+#include <chrono>
 #include "parser.hpp"
-#include "CommandHandler.hpp"
 
 
 using namespace std;
+struct CommandContext {
+  int client_fd;
+};
 
-std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array);
+extern std::set<std::pair<long long, int>> expiringclientset;
+extern std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
+extern std::unordered_map<std::string, std::deque<std::tuple<long long, long long, int>>> keyToClientMap;
+std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx);
 
 int main(){
   cout << unitbuf;
@@ -68,11 +75,33 @@ int main(){
   int MAX_EVENT = 1000;
   struct epoll_event events[MAX_EVENT];
   unordered_map<int, Parser> clients_map;
+
+
   while(true){
-    int no_of_events = epoll_wait(epoll_fd, events, MAX_EVENT, -1);
-
+    long long timeout = -1;
+    if(!expiringclientset.empty()){
+      auto [expirytime, fd] = *expiringclientset.begin();
+      long long nowmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      timeout = expirytime - nowmillisec;
+      if(timeout < 0) timeout = 0;
+    }
+    int no_of_events = epoll_wait(epoll_fd, events, MAX_EVENT, timeout);
+    long long nowmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    while(!expiringclientset.empty() && expiringclientset.begin()->first <= nowmillisec){
+      auto [expirytime, fd] = *expiringclientset.begin();
+      expiringclientset.erase(expiringclientset.begin());
+      std::deque<std::string> keylist = clientToKeyMap[fd];
+      for(int i = 0; i < keylist.size(); i++){
+          std::string removekey = keylist[i];
+          std::erase_if(keyToClientMap[removekey], [fd](const auto& element){ return std::get<2>(element) == fd;});
+          if(keyToClientMap[removekey].empty()) keyToClientMap.erase(removekey);
+      }            
+      clientToKeyMap.erase(fd);
+      string temp = "*-1\r\n";
+      send(fd, temp.data(), temp.size(), 0);
+    }
+    
     for(int i = 0; i < no_of_events; i++){
-
       int fd = events[i].data.fd;
       if(fd == sock){
         struct sockaddr_in client;
@@ -102,6 +131,16 @@ int main(){
         ssize_t size_of_input = 5;
         string res = "-ERR unknown command\r\n";
         size_of_input = recv(fd, buffer, sizeof(buffer), 0);
+        if(size_of_input == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && size_of_input == -1)){
+          std::deque<std::string> keylist = clientToKeyMap[fd];
+          for(int i = 0; i < keylist.size(); i++){
+              std::string removekey = keylist[i];
+              std::erase_if(keyToClientMap[removekey], [fd](const auto& element){ return std::get<2>(element) == fd;});
+              if(keyToClientMap[removekey].empty()) keyToClientMap.erase(removekey);
+          }            
+          clientToKeyMap.erase(fd);
+          std::erase_if(expiringclientset, [fd](const auto& p) { return p.second == fd; });
+        }
         if(size_of_input == 0){
           epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
           close(fd);
@@ -124,6 +163,7 @@ int main(){
           vector<string>& command_array = client.command_array;
           ParseState& state = client.current_state;
           while(p < readbuff.size()){
+            if(clientToKeyMap.contains(fd)) break;
             if(state == STARTING){
               if(readbuff[p] != '*'){
                 state = STARTING;
@@ -169,7 +209,9 @@ int main(){
               client.num_of_elements--;
               if(client.num_of_elements == 0){
                 // call CommandHandler here
-                vector<vector<string>> output_cmd_array = executeCommands(command_array);
+                CommandContext cmdctx;
+                cmdctx.client_fd = fd;
+                vector<vector<string>> output_cmd_array = executeCommands(command_array, cmdctx);
                 string output = OutputString(output_cmd_array);
                 if(!output.empty()){
                   send(fd, output.data(), output.size(), 0);
