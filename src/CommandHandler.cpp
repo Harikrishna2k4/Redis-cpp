@@ -12,6 +12,10 @@
 #include <utility>
 #include <sys/socket.h>
 #include <unordered_set>
+#include <charconv>
+#include "parser.hpp"
+#include <climits>
+
 
 struct CommandContext {
     int client_fd;
@@ -20,11 +24,13 @@ struct CommandContext {
 
 using CommandFn = std::function<std::vector<std::vector<std::string>>(const std::vector<std::string>&, CommandContext&)>;
 
-std::unordered_map<std::string, std::variant<std::string, std::deque<std::string>>> datahashmap;
+std::unordered_map<std::string, std::variant<std::string, std::deque<std::string>, long long>> datahashmap;
 std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
 std::unordered_map<std::string, std::deque<std::tuple<long long, long long, int>>> keyToClientMap; // tuple(timecreated, lifetimeduration, fd)
 std::unordered_map<std::string, std::tuple<long long, std::chrono::time_point<std::chrono::steady_clock>, std::string>> timerhashmap;
 std::set<std::pair<long long, int>> expiringclientset;
+std::unordered_map<int, std::deque<std::vector<std::string>>> transactionQueueMap;
+
 
 std::string toUpper(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
@@ -316,7 +322,7 @@ static std::vector<std::vector<std::string>> handleBlpop(const std::vector<std::
     for(int i = 0; i < str.size(); i++){
         if(str[i] == '.'){
             decimalpointcount++;
-            continue;;
+            continue;
         }
         if('0'> str[i] || str[i] > '9' || decimalpointcount == 2) return {{"Wrong arguement"},{"ERROR"}};
     }
@@ -360,6 +366,46 @@ static std::vector<std::vector<std::string>> handleBlpop(const std::vector<std::
 }
 
 
+static std::vector<std::vector<std::string>> handleIncr(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() != 2){
+        return {{"Exactly two arguements required!"},{"ERROR"}};
+    }
+    if(!datahashmap.contains(command_array[1]) || !commandValidtime(command_array[1])){
+        timerhashmap.erase(command_array[1]);
+        datahashmap[command_array[1]] = "1";
+        return {{"1"}, {"INTEGER"}};
+    }
+    auto* str_ptr = std::get_if<std::string>(& datahashmap.at(command_array[1]));
+    if(str_ptr == nullptr) return {{"Operation against a key holding the wrong kind of value"}, {"WRONGTYPE"}};
+    std::string str = *str_ptr;
+    long long num = 0;
+    const char* start = str_ptr -> data();
+    const char* end = start + str_ptr -> size();
+    auto [ptr, ec] = std::from_chars(start, end, num);
+    if (ec != std::errc() || ptr != end) {
+        return {{"value is not an integer or out of range"}, {"ERROR"}};
+    }
+    if(num == INT64_MAX) return {{"Increment would overflow"},{"ERROR"}};
+    num++;
+    std::string updated = std::to_string(num);
+    *str_ptr = updated;
+    return {{updated}, {"INTEGER"}};
+}
+
+
+static std::vector<std::vector<std::string>> handleMulti(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() != 1){
+        return {{"Exactly one arguements required!"},{"ERROR"}};
+    }
+    if(transactionQueueMap.contains(ctx.client_fd)){
+        return {{"MULTI calls can not be nested"}, {"ERROR"}};
+    }
+    std::deque<std::vector<std::string>> queue;
+    transactionQueueMap[ctx.client_fd] = queue;
+    return {{"OK"}, {"SIMPLE"}};
+}
+
+
 static const std::unordered_map<std::string, CommandFn> commandMap = {
     {"ECHO", handleEcho},
     {"PING", handlePing},
@@ -370,7 +416,9 @@ static const std::unordered_map<std::string, CommandFn> commandMap = {
     {"LPUSH", handleLpush},
     {"LLEN", handleLlen},
     {"LPOP", handleLpop},
-    {"BLPOP", handleBlpop}
+    {"BLPOP", handleBlpop},
+    {"INCR", handleIncr},
+    {"MULTI", handleMulti}
 };
 
 std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx){
@@ -386,4 +434,36 @@ std::vector<std::vector<std::string>> executeCommands(const std::vector<std::str
     return {{"Unknown command"},{"ERROR"}};
 }
 
+void handleExec(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist, CommandContext cmdctx){
+    std::vector<std::vector<std::string>> output_cmd_array = {};
+    if(command_array.size() != 1){
+        output_cmd_array = {{"Wrong number of arguements"}, {"ERROR"}};
+        std::string output = OutputString(output_cmd_array);
+        send(fd, output.data(), output.size(), 0);
+    } else if(transactionAlreadyExist){
+        std::string output;
+        std::deque<std::vector<std::string>>& queue = transactionQueueMap[fd];
+        if(queue.empty()){
+        transactionQueueMap.erase(fd);
+        output = "*0\r\n";
+        send(fd, output.data(), output.size(), 0);
+        } else{
+            output = "*" + std::to_string(queue.size()) + "\r\n";
+            while(!queue.empty()){
+                output_cmd_array = executeCommands(queue.front(), cmdctx);
+                queue.pop_front();
+                output += OutputString(output_cmd_array);
+            }
+            transactionQueueMap.erase(fd);
+            if(!output.empty()){
+                send(fd, output.data(), output.size(), 0);
+            }
+        }
+        
+    } else{
+        output_cmd_array = {{"EXEC without MULTI"}, {"ERROR"}};
+        std::string output = OutputString(output_cmd_array);
+        send(fd, output.data(), output.size(), 0);
+    }
+}
 
