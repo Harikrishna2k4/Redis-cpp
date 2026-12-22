@@ -31,6 +31,9 @@ extern std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
 extern std::unordered_map<std::string, std::deque<std::tuple<long long, long long, int>>> keyToClientMap;
 std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx);
 void handleExec(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist, CommandContext cmdctx);
+void handleDiscard(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist);
+void handleWatch(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist);
+void closeEverything(int fd);
 
 int main(){
   cout << unitbuf;
@@ -135,15 +138,7 @@ int main(){
         string res = "-ERR unknown command\r\n";
         size_of_input = recv(fd, buffer, sizeof(buffer), 0);
         if(size_of_input == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && size_of_input == -1)){
-          std::deque<std::string> keylist = clientToKeyMap[fd];
-          for(int i = 0; i < keylist.size(); i++){
-              std::string removekey = keylist[i];
-              std::erase_if(keyToClientMap[removekey], [fd](const auto& element){ return std::get<2>(element) == fd;});
-              if(keyToClientMap[removekey].empty()) keyToClientMap.erase(removekey);
-          }            
-          clientToKeyMap.erase(fd);
-          transactionQueueMap.erase(fd);
-          std::erase_if(expiringclientset, [fd](const auto& p) { return p.second == fd; });
+          closeEverything(fd);
         }
         if(size_of_input == 0){
           epoll_ctl(epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
@@ -221,21 +216,10 @@ int main(){
                 vector<vector<string>> output_cmd_array = {};
                   if(cmd == "EXEC"){
                     handleExec(command_array, fd, transactionAlreadyExist, cmdctx);
+                  } else if(cmd == "WATCH"){
+                    handleWatch(command_array, fd, transactionAlreadyExist);
                   } else if(cmd == "DISCARD"){
-                    string output = "";
-                    if(command_array.size() == 1){
-                      if(!transactionAlreadyExist){
-                        output_cmd_array = {{"DISCARD without MULTI"}, {"ERROR"}};
-                      } else{
-                        transactionQueueMap.erase(fd);
-                        output_cmd_array = {{"OK"}, {"SIMPLE"}};
-                      }
-                      
-                    } else if(command_array.size() != 1){
-                      output_cmd_array = {{"Exactly one arguements required!"},{"ERROR"}};
-                    }
-                    output = OutputString(output_cmd_array);
-                    send(fd, output.data(), output.size(), 0);
+                    handleDiscard(command_array, fd, transactionAlreadyExist);
                   } else if(transactionAlreadyExist && cmd != "MULTI"){
                     std::deque<std::vector<std::string>>& queue = transactionQueueMap[fd];
                     queue.push_back(command_array);
