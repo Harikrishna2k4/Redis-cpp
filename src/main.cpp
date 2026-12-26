@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <fcntl.h>
 
 
 using namespace std;
@@ -49,7 +50,19 @@ unordered_map<string, string> AOFmap = {
     {"appendfilename", "appendonly.aof"},
     {"appendfsync", "everysec"}
   };
+int aof_fd = -1;
 
+/*
+
+How Real Redis Handles Transactions in AOF
+
+1. During MULTI and Queuing: Nothing is written to the AOF file yet because commands haven't executed.
+2. During DISCARD or Failed WATCH: Nothing is written to the AOF file because the transaction was aborted and memory never changed.
+3. During EXEC:
+	• If the transaction contains no write commands (e.g., only GET or PING), Redis writes nothing to the AOF—not even MULTI or EXEC.
+	• If at least one write command executes, Redis writes MULTI, followed by all the mutating commands, followed by EXEC as one contiguous block in the AOF.
+
+*/
 
 int main(int argc, char* argv[]){
   AOFmap["dir"] = std::filesystem::current_path().string();
@@ -80,9 +93,9 @@ int main(int argc, char* argv[]){
     fs::create_directories(directorypath);
     string filepath = directorypath + "/" + AOFmap["appendfilename"];
     if(!fs::exists(filepath + ".manifest")){
-      ofstream(filepath + ".1.base.rdb", ios::app);
-      ofstream(filepath + ".1.incr.aof", ios::app);
+      int aoffd = open((filepath + ".1.incr.aof").c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
       ofstream manifestfile(filepath + ".manifest", ios::app);
+      aof_fd = aoffd;
       if (!manifestfile.is_open()){
         cerr << "Unable to open file";
         return 1;
@@ -105,12 +118,18 @@ int main(int argc, char* argv[]){
           // read base file in RDB binary format
 
         } else if(!linetext.empty() && strlist[strlist.size() - 1] == "i"){
-          ifstream aoffile(directorypath + "/" + strlist[1], std::ios::binary);
-          if (!aoffile.is_open()) {
-              std::cerr << "Error opening the file!";
+          int fd = open((directorypath + "/" + strlist[1]).c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
+          if (fd == -1) {
+              std::cerr << "Error opening the  append only file!";
               return 1;
           }
-          std::vector<uint8_t> readbuff((std::istreambuf_iterator<char>(aoffile)), std::istreambuf_iterator<char>());
+          aof_fd = fd;
+          std::vector<uint8_t> readbuff;
+          uint8_t buffer[4096];
+          ssize_t readsize;
+          while((readsize = read(fd, buffer, sizeof(buffer))) > 0){
+            readbuff.insert(readbuff.end(), buffer, buffer + readsize);
+          }
           int p = 0;
           vector<string> command_array;
           Parser clientaof;
@@ -137,7 +156,6 @@ int main(int argc, char* argv[]){
               command_array.clear();
             }
           }
-          aoffile.close();
         }
       }
     }
@@ -149,12 +167,20 @@ int main(int argc, char* argv[]){
   int sock = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
   if(sock == -1){
     cerr << "cannot create a socket\n";
+    if (aof_fd != -1) {
+        fsync(aof_fd); 
+        close(aof_fd);
+    }
     return -1;
   }
 
   int reuse = 1;
   if(setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0){
     cerr << "setsockopt failed\n";
+    if (aof_fd != -1) {
+        fsync(aof_fd); 
+        close(aof_fd);
+    }
     return 1;
   }
 
@@ -165,17 +191,29 @@ int main(int argc, char* argv[]){
 
   if(bind(sock, (struct sockaddr*) &hint, sizeof(hint)) == -1){
     cerr << "cannot bind to socket\n";
+    if (aof_fd != -1) {
+        fsync(aof_fd); 
+        close(aof_fd);
+    }
     return -2;
   }
 
   int connectionbacklog = 5;
   if(listen(sock, connectionbacklog) == -1){
     cerr << "failer to listen\n";
+    if (aof_fd != -1) {
+        fsync(aof_fd); 
+        close(aof_fd);
+    }
     return -3;
   }
   int epoll_fd = epoll_create1(0);
   if(epoll_fd == -1){
     cerr << "error in creating epoll\n";
+    if (aof_fd != -1) {
+        fsync(aof_fd); 
+        close(aof_fd);
+    }
     return -4;
   }
 
@@ -190,7 +228,7 @@ int main(int argc, char* argv[]){
   struct epoll_event events[MAX_EVENT];
   unordered_map<int, Parser> clients_map;
 
-
+  long long aofEverySecCounter = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
   while(true){
     long long timeout = -1;
     if(!expiringclientset.empty()){
@@ -199,8 +237,19 @@ int main(int argc, char* argv[]){
       timeout = expirytime - nowmillisec;
       if(timeout < 0) timeout = 0;
     }
+    if((timeout == -1 || timeout > 1000) && AOFmap["appendfsync"] == "everysec" && aof_fd != -1){
+      timeout = 1000;
+    }
     int no_of_events = epoll_wait(epoll_fd, events, MAX_EVENT, timeout);
     long long nowmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if(AOFmap["appendfsync"] == "everysec"){
+      if(nowmillisec - aofEverySecCounter >= 1000){
+        if(aof_fd != -1){
+          aofEverySecCounter = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+          fsync(aof_fd);
+        }
+      }
+    }
     while(!expiringclientset.empty() && expiringclientset.begin()->first <= nowmillisec){
       auto [expirytime, fd] = *expiringclientset.begin();
       expiringclientset.erase(expiringclientset.begin());
@@ -358,7 +407,10 @@ int main(int argc, char* argv[]){
     }
   }
   
-  
+  if (aof_fd != -1) {
+      fsync(aof_fd); 
+      close(aof_fd);
+  }
   close(sock);
   return 0;
 }
