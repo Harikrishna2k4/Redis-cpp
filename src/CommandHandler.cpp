@@ -15,6 +15,11 @@
 #include <charconv>
 #include "parser.hpp"
 #include <climits>
+#include <unistd.h>
+#include <filesystem>
+#include <fstream>
+#include <fcntl.h>
+#include <bits/stdc++.h>
 
 
 struct CommandContext {
@@ -33,12 +38,35 @@ std::unordered_map<int, std::deque<std::vector<std::string>>> transactionQueueMa
 std::unordered_map<int, std::deque<std::string>> clientToKeyWatchMap;
 std::unordered_map<std::string, std::deque<int>> keyToClientWatchMap;
 std::unordered_map<int, bool> clientToBoolWatchMap;
-
+extern std::unordered_map<std::string, std::string> AOFmap;
 
 
 std::string toUpper(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
     return s;
+}
+std::string toLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+std::string serializeToRESP(const std::vector<std::string>& command_array){
+    std::string resp;
+    resp = "*" + std::to_string(command_array.size()) + "\r\n";
+    for(int i = 0; i < command_array.size(); i++){
+        resp += "$" + std::to_string(command_array[i].size()) + "\r\n" + command_array[i] + "\r\n";
+    }
+    return resp;
+}
+
+std::vector<std::string> split(std::string str, char delimiter){
+    std::stringstream ss(str);
+    std::vector<std::string> res;
+    std::string token;
+    while (getline(ss, token, delimiter)) {
+        res.push_back(token);
+    }
+    return res;
 }
 
 void addTowatchHashmaps(const std::string& key){
@@ -457,7 +485,55 @@ static std::vector<std::vector<std::string>> handleUnwatch(const std::vector<std
     return {{"OK"}, {"SIMPLE"}};
 }
 
-static const std::unordered_map<std::string, CommandFn> commandMap = {
+static std::vector<std::vector<std::string>> handleConfig(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if (command_array.size() < 3) return {{"Wrong number of arguments"}, {"ERROR"}};
+    if(toUpper(command_array[1]) == "GET"){
+        std::vector<std::string> outputarray;
+        for(int i = 2; i < command_array.size(); i++){
+            if(AOFmap.contains(toLower(command_array[i]))){
+                outputarray.push_back(command_array[i]);
+                outputarray.push_back(AOFmap[toLower(command_array[i])]);
+            }
+        }
+        return {outputarray, {"ARRAY"}};
+    } else if(toUpper(command_array[1]) == "SET"){
+        if(command_array.size() % 2 != 0) return {{"Wrong number of arguements!"}, {"ERROR"}};
+        for(int i = 2; i < command_array.size(); i+=2){
+            std::string key = toLower(command_array[i]);
+            if(!AOFmap.contains(key)){
+               return {{"Unsupported CONFIG parameter: " + key}, {"ERROR"}};
+            }
+            std::string value = toLower(command_array[i+1]);
+            if(key == "appendonly" && (value != "yes" && value != "no")) return {{"Invalid value: " + value + " for key: "+ key}, {"ERROR"}};
+
+            if(key == "appendfsync" && (value != "no" && value != "everysec" && value != "always")) return {{"Invalid value: " + value + " for key: "+ key}, {"ERROR"}};
+                
+            if(key == "appendfilename" || key == "appenddirname") return {{"Cannot set immutable config"}, {"ERROR"}};
+
+            if (key == "dir") {
+                std::error_code ec;
+                if (ec || !std::filesystem::is_directory(std::filesystem::canonical(command_array[i + 1], ec), ec)) {
+                    return {{"Not a directory"}, {"ERROR"}};
+                }
+            }
+        }
+        for(int i = 2; i < command_array.size(); i+=2){
+            std::string key = toLower(command_array[i]);
+            std::string value = toLower(command_array[i+1]);
+            if(key == "dir"){
+                std::error_code ec;
+                AOFmap[key] = std::filesystem::canonical(command_array[i+1], ec).string();
+                continue;
+            }
+            AOFmap[key] = value;
+        }
+        return {{"OK"}, {"SIMPLE"}};
+    } else{
+        return {{"Invalid arguements"},{"ERROR"}};
+    }
+}
+
+const std::unordered_map<std::string, CommandFn> commandMap = {
     {"ECHO", handleEcho},
     {"PING", handlePing},
     {"SET", handleSet},
@@ -470,7 +546,8 @@ static const std::unordered_map<std::string, CommandFn> commandMap = {
     {"BLPOP", handleBlpop},
     {"INCR", handleIncr},
     {"MULTI", handleMulti},
-    {"UNWATCH", handleUnwatch}
+    {"UNWATCH", handleUnwatch},
+    {"CONFIG", handleConfig}
 };
 
 std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx){
@@ -481,7 +558,28 @@ std::vector<std::vector<std::string>> executeCommands(const std::vector<std::str
     std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
     auto it = commandMap.find(cmd);
     if(it != commandMap.end()){
-        return it -> second(command_array, ctx);
+        
+        std::vector<std::vector<std::string>> result = it -> second(command_array, ctx);
+        if(result[1][0] != "ERROR" && result[1][0] != "WRONGTYPE" && AOFmap["appendonly"] == "yes" && (cmd == "SET" || cmd == "RPUSH" || cmd == "LPUSH" || cmd == "INCR" || cmd == "LPOP")){
+            std::ifstream manifestfile(AOFmap["dir"] + "/" + AOFmap["appenddirname"] + "/" + AOFmap["appendfilename"] + ".manifest");
+            if (manifestfile){
+                std::string linetext;
+                while(std::getline(manifestfile, linetext)){
+                    std::vector<std::string> tokens = split(linetext, ' ');
+                    if(tokens.size() >= 6 && tokens[tokens.size() - 1] == "i"){
+                        int aoffd = open((AOFmap["dir"] + "/" + AOFmap["appenddirname"] + "/" + tokens[1]).data(), O_WRONLY | O_APPEND);
+                        std::string respstr = serializeToRESP(command_array);
+                        write(aoffd, respstr.data(), respstr.size());
+                        if(AOFmap["appendfsync"] == "always"){
+                            fsync(aoffd);
+                        }
+                        close(aoffd);
+                    }
+                }
+            }
+            
+        }
+        return result;
     }
     return {{"Unknown command"},{"ERROR"}};
 }

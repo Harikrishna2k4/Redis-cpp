@@ -18,24 +18,132 @@
 #include <chrono>
 #include "parser.hpp"
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 
 
 using namespace std;
+namespace fs = std::filesystem;
 struct CommandContext {
   int client_fd;
 };
 
+using CommandFn = std::function<std::vector<std::vector<std::string>>(const std::vector<std::string>&, CommandContext&)>;
 extern std::unordered_map<int, std::deque<std::vector<std::string>>> transactionQueueMap;
 extern std::set<std::pair<long long, int>> expiringclientset;
 extern std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
 extern std::unordered_map<std::string, std::deque<std::tuple<long long, long long, int>>> keyToClientMap;
+extern const std::unordered_map<std::string, CommandFn> commandMap;
 std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx);
 void handleExec(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist, CommandContext cmdctx);
 void handleDiscard(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist);
 void handleWatch(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist);
+extern std::string toLower(std::string s);
+extern std::vector<std::string> split(std::string str, char delimiter);
 void closeEverything(int fd);
+unordered_map<string, string> AOFmap = {
+    {"dir", "."},
+    {"appendonly", "no"},
+    {"appenddirname", "appendonlydir"},
+    {"appendfilename", "appendonly.aof"},
+    {"appendfsync", "everysec"}
+  };
 
-int main(){
+
+int main(int argc, char* argv[]){
+  AOFmap["dir"] = std::filesystem::current_path().string();
+  for(int i = 0; i < argc; i++){
+    string arg = argv[i];
+    if(arg.starts_with("--")){
+      string command = toLower(arg.substr(2, arg.size()));
+      if(AOFmap.contains(command)){
+        if(argv[i+1] == nullptr) return 1;
+        string value = argv[i+1];
+        i++;
+        if(command == "appenddirname" || command == "appendfilename"){
+          AOFmap[command] = value;
+        } else if(command == "dir"){
+          AOFmap["dir"] = fs::canonical(value).string();
+        }else{
+          AOFmap[command] = toLower(value);
+        }
+        
+      } else{
+        std::cerr << "Unrecognized option or bad number of args for: " << arg << "\n";
+        return 1;
+      }
+    }
+  }
+  if(AOFmap["appendonly"] == "yes"){
+    string directorypath = AOFmap["dir"] + "/" + AOFmap["appenddirname"];
+    fs::create_directories(directorypath);
+    string filepath = directorypath + "/" + AOFmap["appendfilename"];
+    if(!fs::exists(filepath + ".manifest")){
+      ofstream(filepath + ".1.base.rdb", ios::app);
+      ofstream(filepath + ".1.incr.aof", ios::app);
+      ofstream manifestfile(filepath + ".manifest", ios::app);
+      if (!manifestfile.is_open()){
+        cerr << "Unable to open file";
+        return 1;
+    }
+      manifestfile << "file " + AOFmap["appendfilename"] + ".1.incr.aof seq 1 type i\n";
+      manifestfile << "file " + AOFmap["appendfilename"] + ".1.base.rdb seq 1 type b\n";
+      manifestfile.close();
+    } else{
+      string linetext;
+      ifstream manifestfile(filepath + ".manifest");
+      if (!manifestfile){
+        cerr << "Error opening manifest file";
+        return 1;
+      }
+      while(getline(manifestfile, linetext)){
+        vector<string> strlist = split(linetext, ' ');
+        if(!linetext.empty() && strlist[strlist.size() - 1] == "b"){
+          ifstream basefile(directorypath + "/" + strlist[1]);
+
+          // read base file in RDB binary format
+
+        } else if(!linetext.empty() && strlist[strlist.size() - 1] == "i"){
+          ifstream aoffile(directorypath + "/" + strlist[1], std::ios::binary);
+          if (!aoffile.is_open()) {
+              std::cerr << "Error opening the file!";
+              return 1;
+          }
+          std::vector<uint8_t> readbuff((std::istreambuf_iterator<char>(aoffile)), std::istreambuf_iterator<char>());
+          int p = 0;
+          vector<string> command_array;
+          Parser clientaof;
+          ParseState state;
+          state = STARTING;
+          while(p < readbuff.size()){
+            if(state == STARTING){
+              if(p+1 >= readbuff.size()) break;
+                p++;
+                int parsenum = parseNumber(p, readbuff);
+                p++;
+                clientaof.num_of_elements = parsenum;
+                state = PARSING_ALL_ELEMENTS;
+            } else if(state == PARSING_ALL_ELEMENTS){
+              int prscmd = parseCommand(p, readbuff, command_array);
+              p++;
+              clientaof.num_of_elements--;
+            }
+            if(clientaof.num_of_elements == 0){
+              CommandContext cmdctx;
+              cmdctx.client_fd = -1;
+              executeCommands(command_array, cmdctx);
+              state = STARTING;
+              command_array.clear();
+            }
+          }
+          aoffile.close();
+        }
+      }
+    }
+  }
+
+
   cout << unitbuf;
   cerr << unitbuf;
   int sock = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
@@ -206,42 +314,43 @@ int main(){
               }
               p++;
               client.num_of_elements--;
-              if(client.num_of_elements == 0){
-                // call CommandHandler here
-                CommandContext cmdctx;
-                cmdctx.client_fd = fd;
-                std::string cmd = command_array[0];
-                std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
-                bool transactionAlreadyExist = transactionQueueMap.contains(fd);
-                vector<vector<string>> output_cmd_array = {};
-                  if(cmd == "EXEC"){
-                    handleExec(command_array, fd, transactionAlreadyExist, cmdctx);
-                  } else if(cmd == "WATCH"){
-                    handleWatch(command_array, fd, transactionAlreadyExist);
-                  } else if(cmd == "DISCARD"){
-                    handleDiscard(command_array, fd, transactionAlreadyExist);
-                  } else if(transactionAlreadyExist && cmd != "MULTI"){
-                    std::deque<std::vector<std::string>>& queue = transactionQueueMap[fd];
-                    queue.push_back(command_array);
-                    output_cmd_array = {{"QUEUED"}, {"SIMPLE"}};
-                    string output = OutputString(output_cmd_array);
+            }
+            if(client.num_of_elements == 0){
+              // call CommandHandler here
+              CommandContext cmdctx;
+              cmdctx.client_fd = fd;
+              std::string cmd = command_array[0];
+              std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::toupper);
+              bool transactionAlreadyExist = transactionQueueMap.contains(fd);
+              vector<vector<string>> output_cmd_array = {};
+                if(cmd == "EXEC"){
+                  handleExec(command_array, fd, transactionAlreadyExist, cmdctx);
+                } else if(cmd == "WATCH"){
+                  handleWatch(command_array, fd, transactionAlreadyExist);
+                } else if(cmd == "DISCARD"){
+                  handleDiscard(command_array, fd, transactionAlreadyExist);
+                } else if(transactionAlreadyExist && cmd != "MULTI"){
+                  std::deque<std::vector<std::string>>& queue = transactionQueueMap[fd];
+                  queue.push_back(command_array);
+                  output_cmd_array = {{"QUEUED"}, {"SIMPLE"}};
+                  string output = OutputString(output_cmd_array);
+                  send(fd, output.data(), output.size(), 0);
+                }  else{
+                  output_cmd_array = executeCommands(command_array, cmdctx);
+                  string output = OutputString(output_cmd_array);
+                  if(!output.empty()){
                     send(fd, output.data(), output.size(), 0);
-                  }  else{
-                    output_cmd_array = executeCommands(command_array, cmdctx);
-                    string output = OutputString(output_cmd_array);
-                    if(!output.empty()){
-                      send(fd, output.data(), output.size(), 0);
-                    }
                   }
-                
-                state = STARTING;
-                command_array.clear();
-                if(p >= readbuff.size()){
-                  readbuff.clear();
-                  p = 0;
                 }
+              
+              state = STARTING;
+              command_array.clear();
+              if(p >= readbuff.size()){
+                readbuff.clear();
+                p = 0;
               }
             }
+            
             
           }
         }
