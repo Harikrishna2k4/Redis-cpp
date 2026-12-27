@@ -227,7 +227,6 @@ int main(int argc, char* argv[]){
   int MAX_EVENT = 1000;
   struct epoll_event events[MAX_EVENT];
   unordered_map<int, Parser> clients_map;
-
   long long aofEverySecCounter = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
   while(true){
     long long timeout = -1;
@@ -274,7 +273,6 @@ int main(int argc, char* argv[]){
           cerr << "failed to accept the connection\n";
           continue;
         }
-
         struct epoll_event event;
         event.events = EPOLLIN;
         event.data.fd = clientsocket;
@@ -391,7 +389,6 @@ int main(int argc, char* argv[]){
                     send(fd, output.data(), output.size(), 0);
                   }
                 }
-              
               state = STARTING;
               command_array.clear();
               if(p >= readbuff.size()){
@@ -399,8 +396,6 @@ int main(int argc, char* argv[]){
                 p = 0;
               }
             }
-            
-            
           }
         }
       }

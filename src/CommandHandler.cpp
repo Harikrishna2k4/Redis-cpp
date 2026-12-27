@@ -25,6 +25,7 @@
 struct CommandContext {
     int client_fd;
     int numberOfBLPOP = 0;
+    int execcommand = 0;
 };
 
 
@@ -41,7 +42,6 @@ std::unordered_map<std::string, std::deque<int>> keyToClientWatchMap;
 std::unordered_map<int, bool> clientToBoolWatchMap;
 extern std::unordered_map<std::string, std::string> AOFmap;
 extern int aof_fd;
-
 
 std::string toUpper(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::toupper(c); });
@@ -563,33 +563,59 @@ std::vector<std::vector<std::string>> executeCommands(const std::vector<std::str
     auto it = commandMap.find(cmd);
     if(it != commandMap.end()){
         std::vector<std::vector<std::string>> result = it -> second(command_array, ctx);
-        if(ctx.client_fd != -1 && aof_fd != -1 && result[1][0] != "ERROR" && result[1][0] != "WRONGTYPE" && AOFmap["appendonly"] == "yes"){
-            if(cmd == "SET" || cmd == "RPUSH" || cmd == "LPUSH" || cmd == "INCR" || cmd == "LPOP"){
-                std::string respstr = serializeToRESP(command_array);
-                write(aof_fd, respstr.data(), respstr.size());
-                for(int i = 0; i < ctx.numberOfBLPOP; i++){
-                    std::string arrtemp = serializeToRESP({"LPOP", command_array[1]});
-                    write(aof_fd, arrtemp.data(), arrtemp.size());
-                }
-                ctx.numberOfBLPOP = 0;
-                if(AOFmap["appendfsync"] == "always"){
-                    fsync(aof_fd);
-                }
-            } else if(cmd == "BLPOP" && result[1][0] == "ARRAY"){
-                std::string respstr = serializeToRESP({"LPOP", result[0][0]});
-                write(aof_fd, respstr.data(), respstr.size());
-                if(AOFmap["appendfsync"] == "always"){
-                    fsync(aof_fd);
+        if(!transactionQueueMap.contains(ctx.client_fd)){
+            if(ctx.client_fd != -1 && aof_fd != -1 && result[1][0] != "ERROR" && result[1][0] != "WRONGTYPE" && result[1][0] != "NULL" && AOFmap["appendonly"] == "yes"){
+                if(cmd == "SET" || cmd == "RPUSH" || cmd == "LPUSH" || cmd == "INCR" || cmd == "LPOP"){
+                    std::string respstr = serializeToRESP(command_array);
+                    write(aof_fd, respstr.data(), respstr.size());
+                    for(int i = 0; i < ctx.numberOfBLPOP; i++){
+                        std::string arrtemp = serializeToRESP({"LPOP", command_array[1]});
+                        write(aof_fd, arrtemp.data(), arrtemp.size());
+                    }
+                    ctx.numberOfBLPOP = 0;
+                    if(AOFmap["appendfsync"] == "always"){
+                        fsync(aof_fd);
+                    }
+                } else if(cmd == "BLPOP" && result[1][0] == "ARRAY"){
+                    std::string respstr = serializeToRESP({"LPOP", result[0][0]});
+                    write(aof_fd, respstr.data(), respstr.size());
+                    if(AOFmap["appendfsync"] == "always"){
+                        fsync(aof_fd);
+                    }
                 }
             }
-            
+        } else{
+            if(ctx.client_fd != -1 && aof_fd != -1 && result[1][0] != "ERROR" && result[1][0] != "WRONGTYPE" && result[1][0] != "NULL" && AOFmap["appendonly"] == "yes"){
+                if(cmd == "SET" || cmd == "RPUSH" || cmd == "LPUSH" || cmd == "INCR" || cmd == "LPOP"){
+                    if(ctx.execcommand == 1){
+                        std::string arrtemp = serializeToRESP({"MULTI"});
+                        write(aof_fd, arrtemp.data(), arrtemp.size());
+                        ctx.execcommand = 2;
+                    }
+                    std::string respstr = serializeToRESP(command_array);
+                    write(aof_fd, respstr.data(), respstr.size());
+                    for(int i = 0; i < ctx.numberOfBLPOP; i++){
+                        std::string arrtemp = serializeToRESP({"LPOP", command_array[1]});
+                        write(aof_fd, arrtemp.data(), arrtemp.size());
+                    }
+                    ctx.numberOfBLPOP = 0;
+                } else if(cmd == "BLPOP" && result[1][0] == "ARRAY"){
+                    if(ctx.execcommand == 1){
+                        std::string arrtemp = serializeToRESP({"MULTI"});
+                        write(aof_fd, arrtemp.data(), arrtemp.size());
+                        ctx.execcommand = 2;
+                    }
+                    std::string respstr = serializeToRESP({"LPOP", result[0][0]});
+                    write(aof_fd, respstr.data(), respstr.size());
+                }
+            }
         }
         return result;
     }
     return {{"Unknown command"},{"ERROR"}};
 }
 
-void handleExec(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist, CommandContext cmdctx){
+void handleExec(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist, CommandContext& cmdctx){
     std::vector<std::vector<std::string>> output_cmd_array = {};
     if(command_array.size() != 1){
         output_cmd_array = {{"Wrong number of arguements"}, {"ERROR"}};
@@ -619,22 +645,19 @@ void handleExec(const std::vector<std::string>& command_array, int fd, bool tran
             return;
         } else{
             output = "*" + std::to_string(queue.size()) + "\r\n";
-            if(aof_fd != -1){
-                std::string arrtemp = serializeToRESP({"MULTI"});
-                write(aof_fd, arrtemp.data(), arrtemp.size());
-                if(AOFmap["appendsync"] == "always") fsync(aof_fd);
-            }
+            cmdctx.execcommand = 1;
             while(!queue.empty()){
-                output_cmd_array = executeCommands(queue.front(), cmdctx);
+                std::vector<std::string> commandarray = queue.front();
+                output_cmd_array = executeCommands(commandarray, cmdctx);
                 queue.pop_front();
                 output += OutputString(output_cmd_array);
             }
-            if(aof_fd != -1){
+            if(aof_fd != -1 && AOFmap["appendonly"] == "yes" && cmdctx.execcommand == 2){
                 std::string arrtemp = serializeToRESP({"EXEC"});
                 write(aof_fd, arrtemp.data(), arrtemp.size());
-                if(AOFmap["appendsync"] == "always") fsync(aof_fd);
+                if(AOFmap["appendfsync"] == "always") fsync(aof_fd);
             }
-            
+            cmdctx.execcommand = 0;
             if(!output.empty()){
                 transactionQueueMap.erase(fd);
                 send(fd, output.data(), output.size(), 0);
