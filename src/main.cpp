@@ -28,6 +28,8 @@ using namespace std;
 namespace fs = std::filesystem;
 struct CommandContext {
   int client_fd;
+  int numberOfBLPOP = 0;
+  int execcommand = 0;
 };
 
 using CommandFn = std::function<std::vector<std::vector<std::string>>(const std::vector<std::string>&, CommandContext&)>;
@@ -37,51 +39,57 @@ extern std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
 extern std::unordered_map<std::string, std::deque<std::tuple<long long, long long, int>>> keyToClientMap;
 extern const std::unordered_map<std::string, CommandFn> commandMap;
 std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx);
-void handleExec(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist, CommandContext cmdctx);
+void handleExec(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist, CommandContext& cmdctx);
 void handleDiscard(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist);
 void handleWatch(const std::vector<std::string>& command_array, int fd, bool transactionAlreadyExist);
 extern std::string toLower(std::string s);
 extern std::vector<std::string> split(std::string str, char delimiter);
+std::string serializeToRESP(const std::vector<std::string>& command_array);
 void closeEverything(int fd);
 unordered_map<string, string> AOFmap = {
+  {"dir", "."},
+  {"appendonly", "no"},
+  {"appenddirname", "appendonlydir"},
+  {"appendfilename", "appendonly.aof"},
+  {"appendfsync", "everysec"}
+};
+unordered_map<string, string> RDBmap = {
     {"dir", "."},
-    {"appendonly", "no"},
-    {"appenddirname", "appendonlydir"},
-    {"appendfilename", "appendonly.aof"},
-    {"appendfsync", "everysec"}
+    {"dbfilename", "dump.rdb"}
   };
 int aof_fd = -1;
 
-/*
 
-How Real Redis Handles Transactions in AOF
-
-1. During MULTI and Queuing: Nothing is written to the AOF file yet because commands haven't executed.
-2. During DISCARD or Failed WATCH: Nothing is written to the AOF file because the transaction was aborted and memory never changed.
-3. During EXEC:
-	• If the transaction contains no write commands (e.g., only GET or PING), Redis writes nothing to the AOF—not even MULTI or EXEC.
-	• If at least one write command executes, Redis writes MULTI, followed by all the mutating commands, followed by EXEC as one contiguous block in the AOF.
-
-*/
 
 int main(int argc, char* argv[]){
   AOFmap["dir"] = std::filesystem::current_path().string();
+  RDBmap["dir"] = std::filesystem::current_path().string();
   for(int i = 0; i < argc; i++){
     string arg = argv[i];
     if(arg.starts_with("--")){
       string command = toLower(arg.substr(2, arg.size()));
-      if(AOFmap.contains(command)){
+      if(command == "dir"){
+        if(argv[i+1] == nullptr) return 1;
+        string value = argv[i+1];
+        AOFmap["dir"] = fs::canonical(value).string();
+        RDBmap["dir"] = fs::canonical(value).string();
+        i++;
+      } else if(AOFmap.contains(command)){
         if(argv[i+1] == nullptr) return 1;
         string value = argv[i+1];
         i++;
         if(command == "appenddirname" || command == "appendfilename"){
           AOFmap[command] = value;
-        } else if(command == "dir"){
-          AOFmap["dir"] = fs::canonical(value).string();
-        }else{
+        } else{
           AOFmap[command] = toLower(value);
         }
-        
+      } else if(RDBmap.contains(command)){
+        if(argv[i+1] == nullptr) return 1;
+        string value = argv[i+1];
+        i++;
+        if(command == "dbfilename"){
+          RDBmap[command] = value;
+        }
       } else{
         std::cerr << "Unrecognized option or bad number of args for: " << arg << "\n";
         return 1;
@@ -135,6 +143,8 @@ int main(int argc, char* argv[]){
           Parser clientaof;
           ParseState state;
           state = STARTING;
+          vector<vector<string>> transactionlist;
+          bool multiflag = true;
           while(p < readbuff.size()){
             if(state == STARTING){
               if(p+1 >= readbuff.size()) break;
@@ -151,13 +161,30 @@ int main(int argc, char* argv[]){
             if(clientaof.num_of_elements == 0){
               CommandContext cmdctx;
               cmdctx.client_fd = -1;
-              executeCommands(command_array, cmdctx);
+              if(toLower(command_array[0]) == "multi"){
+                multiflag = false;
+              } else if(multiflag){
+                executeCommands(command_array, cmdctx);
+              } else if(toLower(command_array[0]) == "exec"){
+                for(int i = 0; i < transactionlist.size(); i++){
+                  executeCommands(transactionlist[i], cmdctx);
+                }
+                transactionlist.clear();
+                multiflag = true;
+              } else{
+                transactionlist.push_back(command_array);
+              }
               state = STARTING;
               command_array.clear();
             }
           }
         }
       }
+    }
+  } else{
+    string rdbpath = RDBmap["dir"] + "/" + RDBmap["dbfilename"];
+    if(fs::exists(rdbpath)){
+
     }
   }
 
@@ -227,6 +254,7 @@ int main(int argc, char* argv[]){
   int MAX_EVENT = 1000;
   struct epoll_event events[MAX_EVENT];
   unordered_map<int, Parser> clients_map;
+
   long long aofEverySecCounter = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
   while(true){
     long long timeout = -1;
@@ -273,6 +301,7 @@ int main(int argc, char* argv[]){
           cerr << "failed to accept the connection\n";
           continue;
         }
+
         struct epoll_event event;
         event.events = EPOLLIN;
         event.data.fd = clientsocket;
@@ -389,6 +418,7 @@ int main(int argc, char* argv[]){
                     send(fd, output.data(), output.size(), 0);
                   }
                 }
+              
               state = STARTING;
               command_array.clear();
               if(p >= readbuff.size()){
@@ -396,6 +426,8 @@ int main(int argc, char* argv[]){
                 p = 0;
               }
             }
+            
+            
           }
         }
       }

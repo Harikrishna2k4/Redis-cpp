@@ -41,6 +41,7 @@ std::unordered_map<int, std::deque<std::string>> clientToKeyWatchMap;
 std::unordered_map<std::string, std::deque<int>> keyToClientWatchMap;
 std::unordered_map<int, bool> clientToBoolWatchMap;
 extern std::unordered_map<std::string, std::string> AOFmap;
+extern std::unordered_map<std::string, std::string> RDBmap;
 extern int aof_fd;
 
 std::string toUpper(std::string s) {
@@ -494,7 +495,10 @@ static std::vector<std::vector<std::string>> handleConfig(const std::vector<std:
     if(toUpper(command_array[1]) == "GET"){
         std::vector<std::string> outputarray;
         for(int i = 2; i < command_array.size(); i++){
-            if(AOFmap.contains(toLower(command_array[i]))){
+            if(RDBmap.contains(toLower(command_array[i]))){
+                outputarray.push_back(command_array[i]);
+                outputarray.push_back(RDBmap[toLower(command_array[i])]);
+            } else if(AOFmap.contains(toLower(command_array[i]))){
                 outputarray.push_back(command_array[i]);
                 outputarray.push_back(AOFmap[toLower(command_array[i])]);
             }
@@ -572,7 +576,6 @@ std::vector<std::vector<std::string>> executeCommands(const std::vector<std::str
                         std::string arrtemp = serializeToRESP({"LPOP", command_array[1]});
                         write(aof_fd, arrtemp.data(), arrtemp.size());
                     }
-                    ctx.numberOfBLPOP = 0;
                     if(AOFmap["appendfsync"] == "always"){
                         fsync(aof_fd);
                     }
@@ -610,6 +613,7 @@ std::vector<std::vector<std::string>> executeCommands(const std::vector<std::str
                 }
             }
         }
+        ctx.numberOfBLPOP = 0;
         return result;
     }
     return {{"Unknown command"},{"ERROR"}};
