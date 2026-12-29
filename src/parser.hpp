@@ -177,3 +177,110 @@ inline std::string parseRDB(const std::vector<uint8_t>& readbuff, size_t& p){
   }
   return key;
 }
+
+
+inline bool handleBinaryFile(int fd){
+  std::vector<uint8_t> readbuff;
+  uint8_t buffer[4096];
+  ssize_t readsize;
+  while((readsize = read(fd, buffer, sizeof(buffer))) > 0){
+    readbuff.insert(readbuff.end(), buffer, buffer + readsize);
+  }
+  if (readbuff.empty()){
+    close(fd);
+    return true;
+  }
+  std::string redisfileflag(readbuff.begin(), readbuff.begin() + 5);
+  if (readbuff.size() < 5 || std::string(readbuff.begin(), readbuff.begin() + 5) != "REDIS"){
+    close(fd);
+    return false
+  };
+  size_t p = 0;
+  while(p < readbuff.size() && readbuff[p] != 254 && readbuff[p] != 255){ // FE
+    p++;
+  }
+  if (p >= readbuff.size() || readbuff[p] == 255){
+    close(fd);
+    return false;
+  }
+  p++;
+  // handle database index
+  while(p < readbuff.size() && readbuff[p] != 251){ // FB
+    p++;
+  }
+  p++;
+  int hashmapSize = readRDBsize(readbuff, p);
+  int noOfExiryKeys = readRDBsize(readbuff, p);
+  for(int numofkeys = 0; numofkeys < hashmapSize; numofkeys++){
+    if(p >= readbuff.size()){
+      close(fd);
+      return false;
+    }
+    if(readbuff[p] == 252 || readbuff[p] == 253){
+      int num = 4;
+      if(readbuff[p] == 252) num = 8;
+      p++;
+      long long millisecExpiry = 0;
+      for(int i = 0; i < num; i++){
+        millisecExpiry |= static_cast<uint64_t> (readbuff[p]) << (i * 8);
+        p++;
+      }
+      if(num == 4) millisecExpiry *= 1000;
+      timerhashmap[parseRDB(readbuff, p)] = millisecExpiry;
+    } else{
+        parseRDB(readbuff, p);
+    }
+  }
+  close(fd);
+  return true;
+}
+
+
+inline void readAOFfile(int fd){
+  std::vector<uint8_t> readbuff;
+  uint8_t buffer[4096];
+  ssize_t readsize;
+  while((readsize = read(fd, buffer, sizeof(buffer))) > 0){
+    readbuff.insert(readbuff.end(), buffer, buffer + readsize);
+  }
+  int p = 0;
+  std::vector<std::string> command_array;
+  Parser clientaof;
+  ParseState state;
+  state = STARTING;
+  std::vector<std::vector<std::string>> transactionlist;
+  bool multiflag = true;
+  while(p < readbuff.size()){
+    if(state == STARTING){
+      if(p+1 >= readbuff.size()) break;
+        p++;
+        int parsenum = parseNumber(p, readbuff);
+        p++;
+        clientaof.num_of_elements = parsenum;
+        state = PARSING_ALL_ELEMENTS;
+    } else if(state == PARSING_ALL_ELEMENTS){
+      int prscmd = parseCommand(p, readbuff, command_array);
+      p++;
+      clientaof.num_of_elements--;
+    }
+    if(clientaof.num_of_elements == 0){
+      CommandContext cmdctx;
+      cmdctx.client_fd = -1;
+      if(toLower(command_array[0]) == "multi"){
+        multiflag = false;
+      } else if(multiflag){
+        executeCommands(command_array, cmdctx);
+      } else if(toLower(command_array[0]) == "exec"){
+        for(int i = 0; i < transactionlist.size(); i++){
+          executeCommands(transactionlist[i], cmdctx);
+        }
+        transactionlist.clear();
+        multiflag = true;
+      } else{
+        transactionlist.push_back(command_array);
+      }
+      state = STARTING;
+      command_array.clear();
+    }
+  }
+}

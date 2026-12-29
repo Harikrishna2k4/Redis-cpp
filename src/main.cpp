@@ -113,7 +113,6 @@ int main(int argc, char* argv[]){
         return 1;
     }
       manifestfile << "file " + AOFmap["appendfilename"] + ".1.incr.aof seq 1 type i\n";
-      manifestfile << "file " + AOFmap["appendfilename"] + ".1.base.rdb seq 1 type b\n";
       manifestfile.close();
     } else{
       string linetext;
@@ -125,10 +124,12 @@ int main(int argc, char* argv[]){
       while(getline(manifestfile, linetext)){
         vector<string> strlist = split(linetext, ' ');
         if(!linetext.empty() && strlist[strlist.size() - 1] == "b"){
-          ifstream basefile(directorypath + "/" + strlist[1]);
-
-          // read base file in RDB binary format
-
+          int aofbase_fd = open((directorypath + "/" + strlist[1]).c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
+          bool parsed = handleBinaryFile(aofbase_fd);
+          if(!parsed){
+            cerr << "Invalid File";
+            return 1;
+          }
         } else if(!linetext.empty() && strlist[strlist.size() - 1] == "i"){
           int fd = open((directorypath + "/" + strlist[1]).c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
           if (fd == -1) {
@@ -136,52 +137,7 @@ int main(int argc, char* argv[]){
               return 1;
           }
           aof_fd = fd;
-          std::vector<uint8_t> readbuff;
-          uint8_t buffer[4096];
-          ssize_t readsize;
-          while((readsize = read(fd, buffer, sizeof(buffer))) > 0){
-            readbuff.insert(readbuff.end(), buffer, buffer + readsize);
-          }
-          int p = 0;
-          vector<string> command_array;
-          Parser clientaof;
-          ParseState state;
-          state = STARTING;
-          vector<vector<string>> transactionlist;
-          bool multiflag = true;
-          while(p < readbuff.size()){
-            if(state == STARTING){
-              if(p+1 >= readbuff.size()) break;
-                p++;
-                int parsenum = parseNumber(p, readbuff);
-                p++;
-                clientaof.num_of_elements = parsenum;
-                state = PARSING_ALL_ELEMENTS;
-            } else if(state == PARSING_ALL_ELEMENTS){
-              int prscmd = parseCommand(p, readbuff, command_array);
-              p++;
-              clientaof.num_of_elements--;
-            }
-            if(clientaof.num_of_elements == 0){
-              CommandContext cmdctx;
-              cmdctx.client_fd = -1;
-              if(toLower(command_array[0]) == "multi"){
-                multiflag = false;
-              } else if(multiflag){
-                executeCommands(command_array, cmdctx);
-              } else if(toLower(command_array[0]) == "exec"){
-                for(int i = 0; i < transactionlist.size(); i++){
-                  executeCommands(transactionlist[i], cmdctx);
-                }
-                transactionlist.clear();
-                multiflag = true;
-              } else{
-                transactionlist.push_back(command_array);
-              }
-              state = STARTING;
-              command_array.clear();
-            }
-          }
+          readAOFfile(aof_fd);
         }
       }
     }
@@ -189,47 +145,11 @@ int main(int argc, char* argv[]){
     string rdbpath = RDBmap["dir"] + "/" + RDBmap["dbfilename"];
     if(fs::exists(rdbpath)){
       int rdb_fd = open((rdbpath).c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
-      std::vector<uint8_t> readbuff;
-      uint8_t buffer[4096];
-      ssize_t readsize;
-      while((readsize = read(rdb_fd, buffer, sizeof(buffer))) > 0){
-        readbuff.insert(readbuff.end(), buffer, buffer + readsize);
-      }
-      string redisfileflag(readbuff.begin(), readbuff.begin() + 5);
-      if(redisfileflag != "REDIS"){
-        cerr << "Invalid RDB file";
+      bool parsed = handleBinaryFile(rdb_fd);
+      if(!parsed){
+        cerr << "Invalid File";
         return 1;
       }
-      size_t p = 0;
-       while(p < readbuff.size() && readbuff[p] != 254 && readbuff[p] != 255){ // FE
-        p++;
-       }
-       if (p >= readbuff.size() || readbuff[p] == 255) return 1;
-       p++;
-       // handle database index
-       while(p < readbuff.size() && readbuff[p] != 251){ // FB
-        p++;
-       }
-       p++;
-       int hashmapSize = readRDBsize(readbuff, p);
-       int noOfExiryKeys = readRDBsize(readbuff, p);
-       for(int numofkeys = 0; numofkeys < hashmapSize; numofkeys++){
-        if(p >readbuff.size()) return 1;
-        if(readbuff[p] == 252 || readbuff[p] == 253){
-          int num = 4;
-          if(readbuff[p] == 252) num = 8;
-          p++;
-          long long millisecExpiry = 0;
-          for(int i = 0; i < num; i++){
-            millisecExpiry |= static_cast<uint64_t> (readbuff[p]) << (i * 8);
-            p++;
-          }
-          if(num == 4) millisecExpiry *= 1000;
-          timerhashmap[parseRDB(readbuff, p)] = millisecExpiry;
-        } else{
-          parseRDB(readbuff, p);
-        }
-       }
     }
   }
 

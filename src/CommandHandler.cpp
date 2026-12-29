@@ -141,10 +141,19 @@ static std::vector<std::vector<std::string>> handleSet(const std::vector<std::st
                 return {{"Value is not an integer or out of range"}, {"ERROR"}};
             }
             long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            long long expireAt = 0;
             if (timetype == "EX") {
-                timerhashmap[key] = now_ms + (num * 1000);
-            } else {
-                timerhashmap[key] = now_ms + num;
+                expireAt = now_ms + (num * 1000);
+            } else if(timetype == "PX"){
+                expireAt = now_ms + num;
+            } else{
+                expireAt = num;
+            }
+            if(expireAt >= now_ms){
+                timerhashmap.erase(key);
+                datahashmap.erase(key);
+                addTowatchHashmaps(key);
+                return {{"OK"}, {"SIMPLE"}};
             }
             datahashmap[key] = command_array[2];
             addTowatchHashmaps(key);
@@ -557,6 +566,14 @@ static std::vector<std::vector<std::string>> handleKeys(const std::vector<std::s
     return {list, {"ARRAY"}};
 }
 
+static std::vector<std::vector<std::string>> handleBGREWRITEAOF(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() != 1) return {{"Wrong number of arguements"}, {"ERROR"}};
+    
+    // fork() and create new base file
+
+    return {{"Background append only file rewriting started"}, {"SIMPLE"}};
+}
+
 
 const std::unordered_map<std::string, CommandFn> commandMap = {
     {"ECHO", handleEcho},
@@ -573,7 +590,8 @@ const std::unordered_map<std::string, CommandFn> commandMap = {
     {"MULTI", handleMulti},
     {"UNWATCH", handleUnwatch},
     {"CONFIG", handleConfig},
-    {"KEYS", handleKeys}
+    {"KEYS", handleKeys},
+    {"BGREWRITEAOF", handleBGREWRITEAOF}
 };
 
 std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx){
