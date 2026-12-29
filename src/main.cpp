@@ -22,6 +22,8 @@
 #include <fstream>
 #include <functional>
 #include <fcntl.h>
+#include <variant>
+
 
 
 using namespace std;
@@ -33,6 +35,8 @@ struct CommandContext {
 };
 
 using CommandFn = std::function<std::vector<std::vector<std::string>>(const std::vector<std::string>&, CommandContext&)>;
+extern std::unordered_map<std::string, std::variant<std::string, std::deque<std::string>, long long>> datahashmap;
+extern std::unordered_map<std::string, long long> timerhashmap;
 extern std::unordered_map<int, std::deque<std::vector<std::string>>> transactionQueueMap;
 extern std::set<std::pair<long long, int>> expiringclientset;
 extern std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
@@ -184,7 +188,48 @@ int main(int argc, char* argv[]){
   } else{
     string rdbpath = RDBmap["dir"] + "/" + RDBmap["dbfilename"];
     if(fs::exists(rdbpath)){
-
+      int rdb_fd = open((rdbpath).c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
+      std::vector<uint8_t> readbuff;
+      uint8_t buffer[4096];
+      ssize_t readsize;
+      while((readsize = read(rdb_fd, buffer, sizeof(buffer))) > 0){
+        readbuff.insert(readbuff.end(), buffer, buffer + readsize);
+      }
+      string redisfileflag(readbuff.begin(), readbuff.begin() + 5);
+      if(redisfileflag != "REDIS"){
+        cerr << "Invalid RDB file";
+        return 1;
+      }
+      size_t p = 0;
+       while(p < readbuff.size() && readbuff[p] != 254 && readbuff[p] != 255){ // FE
+        p++;
+       }
+       if (p >= readbuff.size() || readbuff[p] == 255) return 1;
+       p++;
+       // handle database index
+       while(p < readbuff.size() && readbuff[p] != 251){ // FB
+        p++;
+       }
+       p++;
+       int hashmapSize = readRDBsize(readbuff, p);
+       int noOfExiryKeys = readRDBsize(readbuff, p);
+       for(int numofkeys = 0; numofkeys < hashmapSize; numofkeys++){
+        if(p >readbuff.size()) return 1;
+        if(readbuff[p] == 252 || readbuff[p] == 253){
+          int num = 4;
+          if(readbuff[p] == 252) num = 8;
+          p++;
+          long long millisecExpiry = 0;
+          for(int i = 0; i < num; i++){
+            millisecExpiry |= static_cast<uint64_t> (readbuff[p]) << (i * 8);
+            p++;
+          }
+          if(num == 4) millisecExpiry *= 1000;
+          timerhashmap[parseRDB(readbuff, p)] = millisecExpiry;
+        } else{
+          parseRDB(readbuff, p);
+        }
+       }
     }
   }
 

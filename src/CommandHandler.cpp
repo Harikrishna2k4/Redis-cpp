@@ -34,7 +34,7 @@ using CommandFn = std::function<std::vector<std::vector<std::string>>(const std:
 std::unordered_map<std::string, std::variant<std::string, std::deque<std::string>, long long>> datahashmap;
 std::unordered_map<int, std::deque<std::string>> clientToKeyMap;
 std::unordered_map<std::string, std::deque<std::tuple<long long, long long, int>>> keyToClientMap; // tuple(timecreated, lifetimeduration, fd)
-std::unordered_map<std::string, std::tuple<long long, std::chrono::time_point<std::chrono::steady_clock>, std::string>> timerhashmap;
+std::unordered_map<std::string, long long> timerhashmap; // <key, unix time in millisecond>
 std::set<std::pair<long long, int>> expiringclientset;
 std::unordered_map<int, std::deque<std::vector<std::string>>> transactionQueueMap;
 std::unordered_map<int, std::deque<std::string>> clientToKeyWatchMap;
@@ -83,13 +83,9 @@ void addTowatchHashmaps(const std::string& key){
 
 inline bool commandValidtime(const std::string& key, int fd){
     if(timerhashmap.contains(key)){
-        std::chrono::time_point<std::chrono::steady_clock> nowtime = std::chrono::steady_clock::now();
-        auto [expiryduration, starttime, timetype] = timerhashmap[key];
-        std::string timeunit = toUpper(timetype);
-        auto elapsedduration = nowtime - starttime;
-        auto elapsedmillisec = std::chrono::duration_cast<std::chrono::milliseconds>(elapsedduration).count();
-        auto elapsedsec = std::chrono::duration_cast<std::chrono::seconds>(elapsedduration).count();
-        if((timeunit == "PX" && elapsedmillisec >= expiryduration) || (timeunit == "EX" && elapsedsec >= expiryduration)){
+        long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        long long expirytime = timerhashmap[key];
+        if(now_ms >= expirytime){
             datahashmap.erase(key);
             timerhashmap.erase(key);
             addTowatchHashmaps(key);
@@ -144,7 +140,12 @@ static std::vector<std::vector<std::string>> handleSet(const std::vector<std::st
             if (ec != std::errc() || ptr != end) {
                 return {{"Value is not an integer or out of range"}, {"ERROR"}};
             }
-            timerhashmap[key] = {std::stoi(command_array[4]), std::chrono::steady_clock::now(), command_array[3]};
+            long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            if (timetype == "EX") {
+                timerhashmap[key] = now_ms + (num * 1000);
+            } else {
+                timerhashmap[key] = now_ms + num;
+            }
             datahashmap[key] = command_array[2];
             addTowatchHashmaps(key);
             return {{"OK"},{"SIMPLE"}};
@@ -541,6 +542,22 @@ static std::vector<std::vector<std::string>> handleConfig(const std::vector<std:
     }
 }
 
+
+static std::vector<std::vector<std::string>> handleKeys(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(command_array.size() != 2) return {{"Wrong number of arguements"}, {"ERROR"}};
+    std::vector<std::string> list;
+    if(command_array[1] == "*"){
+        long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        for(const auto& [key, value] : datahashmap){
+            if(timerhashmap.contains(key) && timerhashmap[key] <= now_ms) continue;
+            list.push_back(key);
+        }
+        
+    }
+    return {list, {"ARRAY"}};
+}
+
+
 const std::unordered_map<std::string, CommandFn> commandMap = {
     {"ECHO", handleEcho},
     {"PING", handlePing},
@@ -555,7 +572,8 @@ const std::unordered_map<std::string, CommandFn> commandMap = {
     {"INCR", handleIncr},
     {"MULTI", handleMulti},
     {"UNWATCH", handleUnwatch},
-    {"CONFIG", handleConfig}
+    {"CONFIG", handleConfig},
+    {"KEYS", handleKeys}
 };
 
 std::vector<std::vector<std::string>> executeCommands(const std::vector<std::string>& command_array, CommandContext& ctx){
@@ -757,3 +775,4 @@ void closeEverything(int fd){
     clientToBoolWatchMap.erase(fd);
     std::erase_if(expiringclientset, [fd](const auto& p) { return p.second == fd; });
 }
+

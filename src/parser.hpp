@@ -3,7 +3,10 @@
 #include <string>
 #include <deque>
 #include <cstdint>
+#include <variant>
 
+
+extern std::unordered_map<std::string, std::variant<std::string, std::deque<std::string>, long long>> datahashmap;
 
 enum ParseState{
   STARTING,
@@ -109,4 +112,68 @@ inline std::string OutputString(std::vector<std::vector<std::string>>& output_cm
     return "";
   }
   return "";
+}
+
+
+inline int readRDBsize(const std::vector<uint8_t>& readbuff, size_t& p){
+  uint8_t len = readbuff[p];
+  int size = 0;
+  if((((len >> 7) & 1) == 0) && (((len >> 6) & 1) == 0)){// length till 63
+    size = len & 0x3F;
+    p++;
+  } else if((((len >> 7) & 1) == 1) && (((len >> 6) & 1) == 0)){// very large number
+    p++;
+    size = (static_cast<uint32_t>(readbuff[p]) << 24) | (static_cast<uint32_t>(readbuff[p+1]) << 16) | (static_cast<uint32_t>(readbuff[p+2]) << 8) | static_cast<uint32_t>(readbuff[p+3]);
+    p += 4;
+  } else if((((len >> 7) & 1) == 0) && (((len >> 6) & 1) == 1)){// medium size number
+    size = (static_cast<uint16_t>(readbuff[p] & 0x3F) << 8) | readbuff[p+1];
+    p += 2;
+  }
+  return size;
+}
+
+
+inline std::string readRDBstring(const std::vector<uint8_t>& readbuff, size_t& p){
+  uint8_t len = readbuff[p];
+  std::string str;
+  int size = readRDBsize(readbuff, p);
+  if((((len >> 7) & 1) == 1) && (((len >> 6) & 1) == 1)){// number as string
+    if(len == 0xC0){
+      p++;
+      str = std::to_string(static_cast<int8_t>(readbuff[p]));
+      size = 1;
+    } else if(len == 0xC1){
+      p++;
+      str = std::to_string(static_cast<int16_t>((static_cast<int16_t>(readbuff[p+1]) << 8) | readbuff[p]));
+      size = 2;
+    } else if(len == 0xC2){
+      p++;
+      str = std::to_string(static_cast<int32_t>((static_cast<uint32_t>(readbuff[p+3]) << 24) | (static_cast<uint32_t>(readbuff[p+2]) << 16) | (static_cast<uint32_t>(readbuff[p+1]) << 8) | static_cast<uint32_t>(readbuff[p])));
+      size = 4;
+    }
+  } else{
+    str.assign(reinterpret_cast<const char*>(&readbuff[p]), size);
+  }
+  
+  p += size;
+  return str;
+}
+
+
+inline std::string parseRDB(const std::vector<uint8_t>& readbuff, size_t& p){
+  uint8_t valuetype = readbuff[p];
+  p++;
+  std::string key = readRDBstring(readbuff, p);
+  if(valuetype == 0){ //string
+    std::string value = readRDBstring(readbuff, p);
+    datahashmap[key] = value;
+  } else if(valuetype == 1){ //list
+    int listsize = readRDBsize(readbuff, p);
+    std::deque<std::string> list;
+    for(int i = 0; i < listsize; i++){
+      list.push_back(readRDBstring(readbuff, p));
+    }
+    datahashmap[key] = list;
+  }
+  return key;
 }
