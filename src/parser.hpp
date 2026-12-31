@@ -114,6 +114,59 @@ inline std::string OutputString(std::vector<std::vector<std::string>>& output_cm
   return "";
 }
 
+inline std::vector<uint8_t> writeRDBsize(size_t size){
+  uint8_t temp = 0;
+  std::vector<uint8_t> ans;
+  if(size <= 63){
+    return {static_cast<uint8_t>(size)};
+  }
+  if(size <= 16383){
+    temp = (1 << 6);
+    uint16_t shrinkedsize = static_cast<uint16_t>(size);
+    for(int i = 13; i >= 8; i--){
+      uint16_t digitextracter = 1;
+      digitextracter <<= i;
+      digitextracter &= shrinkedsize;
+      temp |= (digitextracter >> 8);
+    }
+    ans.push_back(temp);
+    temp = 0;
+    for(int i = 7; i >= 0; i--){
+      uint32_t digitextracter = 1;
+      digitextracter <<= i;
+      digitextracter &= shrinkedsize;
+      temp |= digitextracter;
+    }
+    ans.push_back(temp);
+    return ans;
+  }
+  ans.push_back((1 << 7));
+  uint32_t shrinkedsize = static_cast<uint32_t>(size);
+  int i = 31;
+  while(i >= 0){
+    temp = 0;
+    for(int j = 0; j < 8; j++){
+      uint32_t digitextracter = 1;
+      digitextracter <<= i;
+      digitextracter &= shrinkedsize;
+      temp |= (digitextracter >> ((i / 8) * 8));
+      i--;
+    }
+    ans.push_back(temp);
+  }
+  return ans;
+}
+
+
+inline std::vector<uint8_t> writeRDBstring(std::string str){
+  std::vector<uint8_t> ans;
+  std::vector<uint8_t> encoded_size = writeRDBsize(str.size());
+  ans.insert(ans.end(), encoded_size.begin(), encoded_size.end());
+
+  
+}
+
+
 
 inline int readRDBsize(const std::vector<uint8_t>& readbuff, size_t& p){
   uint8_t len = readbuff[p];
@@ -193,7 +246,7 @@ inline bool handleBinaryFile(int fd){
   std::string redisfileflag(readbuff.begin(), readbuff.begin() + 5);
   if (readbuff.size() < 5 || std::string(readbuff.begin(), readbuff.begin() + 5) != "REDIS"){
     close(fd);
-    return false
+    return false;
   };
   size_t p = 0;
   while(p < readbuff.size() && readbuff[p] != 254 && readbuff[p] != 255){ // FE

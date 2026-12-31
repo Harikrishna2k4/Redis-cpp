@@ -20,6 +20,8 @@
 #include <fstream>
 #include <fcntl.h>
 #include <bits/stdc++.h>
+#include <functional>
+#include <fcntl.h>
 
 
 struct CommandContext {
@@ -567,9 +569,67 @@ static std::vector<std::vector<std::string>> handleKeys(const std::vector<std::s
 }
 
 static std::vector<std::vector<std::string>> handleBGREWRITEAOF(const std::vector<std::string>& command_array, CommandContext& ctx){
+    if(AOFmap["appendonly"] == "no") return {{"AOF not enabled!"}, {"ERROR"}};
     if(command_array.size() != 1) return {{"Wrong number of arguements"}, {"ERROR"}};
-    
-    // fork() and create new base file
+    std::string directorypath = AOFmap["dir"] + "/" + AOFmap["appenddirname"];
+    std::string filepath = directorypath + "/" + AOFmap["appendfilename"];
+    std::ifstream manifestfile(filepath + ".manifest");
+    if (!manifestfile.is_open()){
+        return {{"Cannot open file"}, {"ERROR"}};
+    }
+    std::string linetext;
+    std::vector<std::string> linelist;
+    while(std::getline(manifestfile, linetext)){
+        if (linetext.empty()) continue;
+        std::vector<std::string> strlist = split(linetext, ' ');
+        if(!linetext.empty() && strlist[strlist.size() - 1] == "i"){
+            linelist.push_back("file " + strlist[1] + " seq 1 type h\n");
+            linelist.push_back("file " + AOFmap["appendfilename"] + ".2.incr.aof seq 2 type i\n");
+            int new_aof = open((directorypath + "/" + AOFmap["appendfilename"] + ".2.incr.aof").c_str(), O_APPEND | O_RDWR | O_CREAT, 0644);
+            close(aof_fd);
+            aof_fd = new_aof;
+        } else if(!linetext.empty() && strlist[strlist.size() - 1] == "b"){
+            linelist.push_back("file " + strlist[1] + " seq 1 type h\n");
+        } else{
+            linelist.push_back(linetext);
+        }
+    }
+    linelist.push_back("file " + AOFmap["appendfilename"] + ".1.tempbase.aof seq 1 type b\n");
+    manifestfile.close();
+    std::ofstream tempmanifextFile(filepath + ".tempmanifest", std::ios::out | std::ios::trunc);
+    for (const std::string& line : linelist) {
+        tempmanifextFile << line;
+    }
+    tempmanifextFile.close();
+    pid_t pid = fork();
+    if(pid == -1){
+        return {{"Unable to create child process"}, {"ERROR"}};
+    } else if(pid <= 0){
+        //child
+        int baseAOF = open((directorypath + "/" + AOFmap["appendfilename"] + ".1.tempbase.aof").c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);
+        if(baseAOF >= 0){
+            std::string str;
+            str.reserve(4096);
+            str += "REDIS0011";
+            std::vector<uint8_t> buffarr;
+            buffarr.insert(buffarr.end(), {250, 254, 00, 251});
+            std::vector<uint8_t> encoded_size = writeRDBsize(datahashmap.size());
+            buffarr.insert(buffarr.end(), encoded_size.begin(), encoded_size.end());
+            encoded_size = writeRDBsize(timerhashmap.size());
+            buffarr.insert(buffarr.end(), encoded_size.begin(), encoded_size.end());
+            for(const auto&[key, value]: datahashmap){
+                
+            }
+            str.push_back(static_cast<char>());
+
+
+
+
+            write(baseAOF, str.data(), str.size());
+
+        }
+        
+    } 
 
     return {{"Background append only file rewriting started"}, {"SIMPLE"}};
 }
